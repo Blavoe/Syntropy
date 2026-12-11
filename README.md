@@ -50,3 +50,4 @@ Stand at opposite corners and mark them with `#sel 1` and `#sel 2`. Either comma
 A selection can contain up to 32,768 blocks, including both corners. The limit on each horizontal axis is 256 blocks. Y ranges from −64 to 319.
 
 Settings and startup diagnostics are in `%LOCALAPPDATA%\Syntropy\settings.json` and `%LOCALAPPDATA%\Syntropy\startup.log`.
+for now this is over a year of work, im still working on this, i have to test other things and upload them just need to make them work correctly, still needing a lot of work and improvements.
