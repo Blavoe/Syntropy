@@ -1,4 +1,4 @@
-#include "navigator.h"
+#include "syntropy_navigation.h"
 
 #include <algorithm>
 #include <chrono>
@@ -15,12 +15,12 @@ namespace {
     constexpr std::size_t input_up_right = 15;
 }
 
-navigator* navigator::get() {
-    static navigator service;
+Syntropy_navigation* Syntropy_navigation::get() {
+    static Syntropy_navigation service;
     return &service;
 }
 
-bool navigator::request_navigation(const void* owner, const navigation_request& request) {
+bool Syntropy_navigation::request_navigation(const void* owner, const navigation_request& request) {
     if (!owner || (selection_running && owner != this) || (external_owner && external_owner != owner)) return false;
     if (is_running()) stop_route();
     external_owner = owner;
@@ -30,7 +30,7 @@ bool navigator::request_navigation(const void* owner, const navigation_request& 
     return true;
 }
 
-bool navigator::suspend_navigation(const void* owner) {
+bool Syntropy_navigation::suspend_navigation(const void* owner) {
     if (!owns_navigation(owner)) return false;
     if (external_suspended) return true;
     external_suspended = true;
@@ -45,12 +45,12 @@ bool navigator::suspend_navigation(const void* owner) {
     return true;
 }
 
-bool navigator::reserve_navigation(const void* owner, const navigation_request& request) {
+bool Syntropy_navigation::reserve_navigation(const void* owner, const navigation_request& request) {
     if (!owns_navigation(owner) && !request_navigation(owner, request)) return false;
     return suspend_navigation(owner);
 }
 
-bool navigator::update_navigation(const void* owner, const navigation_request& request) {
+bool Syntropy_navigation::update_navigation(const void* owner, const navigation_request& request) {
     if (!owns_navigation(owner)) return false;
     const auto& a = external_request.goal;
     const auto& b = request.goal;
@@ -73,7 +73,16 @@ bool navigator::update_navigation(const void* owner, const navigation_request& r
     external_request = request;
     external_suspended = false;
     current_goal = request.goal;
+    following_prefix = false;
+    route_search.reset();
+    walking_search.reset();
+    mining_candidate.reset();
+    continuation_search.reset();
+    route_to_join.reset();
+    swim_join.reset();
     current_path.clear();
+    evading_mob = mob_escape_blocked_warning = false;
+    mob_escape_retry_ticks = 0;
     path_index = 1;
     tick_counter = 999;
     stuck_ticks = centering_ticks = retry_delay = failure_count = recovery_count = recovery_age = 0;
@@ -87,11 +96,11 @@ bool navigator::update_navigation(const void* owner, const navigation_request& r
     return true;
 }
 
-void navigator::cancel_navigation(const void* owner) {
+void Syntropy_navigation::cancel_navigation(const void* owner) {
     if (owner && external_owner == owner) stop_route();
 }
 
-navigator::navigation_status navigator::status() const {
+Syntropy_navigation::navigation_status Syntropy_navigation::status() const {
     if (!external_owner) return navigation_status::idle;
     if (state == route_state::reached) return navigation_status::reached;
     if (state == route_state::failed) return navigation_status::failed;
@@ -100,11 +109,13 @@ navigator::navigation_status navigator::status() const {
     return navigation_status::running;
 }
 
-void navigator::clear_route_history() {
+void Syntropy_navigation::clear_route_history() {
+    following_prefix = false;
     failed_steps.clear();
+    failed_cuts.clear();
     nearby_mobs.clear();
-    evading_mob = false;
-    ticks_to_mob_scan = 0;
+    evading_mob = mob_escape_blocked_warning = false;
+    mob_escape_retry_ticks = ticks_to_mob_scan = 0;
     inspect_at = 0;
     failed_crossings.clear();
     swim_progress.reset();
@@ -112,6 +123,8 @@ void navigator::clear_route_history() {
     route_to_join.reset();
     swim_join.reset();
     route_search.reset();
+    walking_search.reset();
+    mining_candidate.reset();
     continuation_search.reset();
     checked_frontier.reset();
     walked.clear();
@@ -130,8 +143,16 @@ void navigator::clear_route_history() {
     surfacing = false;
 }
 
-void navigator::begin_route() {
+void Syntropy_navigation::begin_route() {
     clear_route_history();
+    last_search_stats = last_walk_stats = {};
+    route_decision = "not planned";
+    search_deadline.reset();
+    navigation_ticks = inventory_check = last_water_warning = last_cut_warning = 0;
+    inventory_slot = pending_tool_slot = -1;
+    jump_delay = terrain_retries = stalled_replans = 0;
+    retry_origin.reset();
+    breath_recovery = submerged_ticks = 0;
     last_water_position.reset();
     water_drift = {};
     water_travel = {};
@@ -168,7 +189,7 @@ void navigator::begin_route() {
     publish_render_path();
 }
 
-void navigator::stop_route(LocalPlayer* player) {
+void Syntropy_navigation::stop_route(LocalPlayer* player) {
     clear_route_history();
     if (selection_running) {
         selection_running = false;
@@ -186,14 +207,13 @@ void navigator::stop_route(LocalPlayer* player) {
     resync_incident_window_ticks = resync_incident_count = 0;
     active = false;
     goto_running = false;
-    goto_approximate = false;
     state = route_state::idle;
     active_dimension = -1;
     active_region = nullptr;
     publish_render_path();
 }
 
-void navigator::reset_rubberband_tracking() {
+void Syntropy_navigation::reset_rubberband_tracking() {
     pending_move_corrections.store(0, std::memory_order_release);
     sampled_position = false;
     resync_water_motion.reset();
@@ -202,9 +222,11 @@ void navigator::reset_rubberband_tracking() {
     resync_elapsed_ticks = resync_stable_ticks = 0;
 }
 
-void navigator::begin_rubberband_resync(LocalPlayer* player) {
+void Syntropy_navigation::begin_rubberband_resync(LocalPlayer* player) {
     stop_horizontal(player);
     route_search.reset();
+    walking_search.reset();
+    mining_candidate.reset();
     continuation_search.reset();
     checked_frontier.reset();
     swim_join.reset();
@@ -227,14 +249,15 @@ void navigator::begin_rubberband_resync(LocalPlayer* player) {
     resyncing = true;
     resync_elapsed_ticks = resync_stable_ticks = 0;
     if (resync_incident_window_ticks <= 0) resync_incident_count = 0;
-    resync_incident_window_ticks = 200; // 10s at 20 TPS; retry limits are per burst
+    resync_incident_window_ticks = 200; // reset the retry count between correction bursts
     ++resync_incident_count;
+    route_decision = "server correction, waiting for stable movement";
     state = resync_incident_count >= std::clamp(resync_retry_limit, 2, 8) ? route_state::failed : route_state::resyncing;
     if (state == route_state::failed) resyncing = false;
     publish_render_path();
 }
 
-bool navigator::tick_rubberband_guard(LocalPlayer* player) {
+bool Syntropy_navigation::tick_rubberband_guard(LocalPlayer* player) {
     if (!player || !rubberband_guard || !moving_enabled() || selection_running) {
         pending_move_corrections.store(0, std::memory_order_release);
         sampled_position = false;
@@ -255,8 +278,7 @@ bool navigator::tick_rubberband_guard(LocalPlayer* player) {
     if (resyncing) {
         bool settled = horizontal_motion < .08f;
         if (swim_contact) {
-            // At far coordinates a float has bigger steps. Compare water drift
-            // with a little tolerance for that quantization, not just raw jitter.
+            // floats lose precision far out, allow for that before calling the water motion a correction
             const float coord = std::max(std::abs(pos.x), std::abs(pos.z));
             const float spacing = std::nextafter(coord, std::numeric_limits<float>::infinity()) - coord;
             const bool steady = resync_water_motion && horizontal_motion < .40f &&
@@ -265,7 +287,7 @@ bool navigator::tick_rubberband_guard(LocalPlayer* player) {
             if (packets) resync_water_motion.reset();
             else resync_water_motion = Vec2<float>{dx, dz};
             const float feet = player->aabbShape ? player->aabbShape->aabb.lower.y : pos.y;
-            set_swim_input(player, feet<swim_contact->y+pathfinder::swim_feet_offset);
+            set_swim_input(player, feet<swim_contact->y+Syntropy_path::swim_feet_offset);
         } else {
             resync_water_motion.reset();
             stop_horizontal(player);
@@ -298,7 +320,7 @@ bool navigator::tick_rubberband_guard(LocalPlayer* player) {
         correction_burst = std::min(8, correction_burst + static_cast<int>(std::min(packets, 8u)));
     }
 
-    // A teleport can move the player across several cells in one tick.
+    // a teleport can cross several cells in one tick
     bool suspicious = sampled_position && requested_move && horizontal_motion > 7.0f;
     if (swim_contact && sampled_position) {
         const float vertical = std::abs(pos.y-last_sampled_position.y);
@@ -306,23 +328,22 @@ bool navigator::tick_rubberband_guard(LocalPlayer* player) {
             (packets && (horizontal_motion > .40f || vertical > .55f));
     }
     if (sampled_position && requested_move && player->onGround() && !swim_contact && !player->isInWater()) {
-        // Walking backwards while asking to move forward is a better signal
-        // than just looking at low speed (stairs and corners also slow us down).
+        // stairs are slow too, moving against our input is a better correction signal
         const float forward_progress = dx * intent_world_x + dz * intent_world_z;
         const bool recent_correction = packets > 0 || correction_window_ticks > 0;
         const float backwards_threshold = recent_correction ? 0.30f : 0.90f;
         if (forward_progress < -backwards_threshold && horizontal_motion < 12.f) suspicious = true;
 
-        // More than one correction can be queued before a visible position update.
+        // several corrections can arrive before the next visible position update
         if (correction_burst >= 3) suspicious = true;
 
         if (forward_progress < 0.015f && horizontal_motion < 0.35f) ++no_progress_ticks;
         else no_progress_ticks = 0;
         if (no_progress_ticks >= 19 && goto_running && !recent_correction && !suspicious && path_index<current_path.steps.size()) {
-            // This is a plain stuck step, not rubberbanding. Hand it to the
-            // obstacle recovery path instead of burning a server-resync retry.
+            // a blocked step needs a new route, keep the resync retries for server corrections
             const auto blocked = current_path.steps[path_index].feet;
             no_progress_ticks = 0;
+            route_decision = "no forward movement, checking the obstruction";
             recover(player, blocked);
             return true;
         }
@@ -340,15 +361,21 @@ bool navigator::tick_rubberband_guard(LocalPlayer* player) {
     return false;
 }
 
-void navigator::on_receive_packet(Packet* packet, bool& cancel) {
+void Syntropy_navigation::on_receive_packet(Packet* packet, bool& cancel) {
     (void)cancel;
     if (rubberband_guard && packet && packet->getId() == PacketID::CorrectPlayerMovePrediction)
         pending_move_corrections.fetch_add(1, std::memory_order_relaxed);
 }
 
-void navigator::on_normal_tick(LocalPlayer* player) {
+void Syntropy_navigation::on_normal_tick(LocalPlayer* player) {
     if (!is_running()) return;
-    struct status_publisher { navigator* self; ~status_publisher() {
+    ++navigation_ticks;
+    if (jump_delay) --jump_delay;
+    if (!failed_crossings.empty()) std::erase_if(failed_crossings, [&](const auto& c) {return navigation_ticks >= c.until;});
+    while (!failed_steps.empty() && navigation_ticks >= failed_steps.front().until) failed_steps.pop_front();
+    while (!failed_cuts.empty() && navigation_ticks >= failed_cuts.front().until) failed_cuts.pop_front();
+    search_deadline.reset();
+    struct status_publisher { Syntropy_navigation* self; ~status_publisher() {
         self->render_state.store(static_cast<int>(self->state), std::memory_order_relaxed);
     } } publisher{this};
     if (!player || !Game::clientInstance || !player->stateVector) {
@@ -410,7 +437,7 @@ void navigator::on_normal_tick(LocalPlayer* player) {
         state = route_state::paused;
         return;
     }
-    swim_contact = goto_running && swimming_enabled() ? pathfinder::water_contact(player, region) : std::nullopt;
+    swim_contact = goto_running && swimming_enabled() ? Syntropy_path::water_contact(player, region) : std::nullopt;
     if (swim_contact) {
         const auto p = player->getPos();
         water_travel = {};
@@ -434,7 +461,27 @@ void navigator::on_normal_tick(LocalPlayer* player) {
     }
     coasting_in_water = false;
     if (state != route_state::failed && tick_rubberband_guard(player)) return;
-    if (goto_running && handle_mobs(player, region)) return;
+    // the sdk has no air counter, reserve a dry interval between dives
+    bool underwater = false;
+    if (swim_contact) {
+        const auto eye = player->getEyePos();
+        underwater = std::abs(eye.x) <= 30000000.f && std::abs(eye.z) <= 30000000.f && eye.y >= -65.f &&
+            eye.y <= 322.f && Syntropy_path::is_water(region->getBlock(eye.floor().CastTo<int>()));
+    }
+    if (underwater) {
+        submerged_ticks = std::min(300, submerged_ticks+1);
+        breath_recovery = 60;
+    } else {
+        if (breath_recovery) --breath_recovery;
+        if (!breath_recovery) submerged_ticks = 0;
+    }
+    if (goto_running && handle_mobs(player, region, underwater)) {
+        if (swim_contact) {
+            swim_target_y = swim_contact->y+Syntropy_path::swim_feet_offset;
+            maintain_swim(player, region);
+        }
+        return;
+    }
     if (leaving_ledge && swim_contact && path_index<current_path.steps.size()) {
         const auto landing = current_path.steps[path_index].feet;
         if (std::abs(landing.x-swim_contact->x) <= 1 && std::abs(landing.z-swim_contact->z) <= 1 &&
@@ -470,7 +517,7 @@ void navigator::on_normal_tick(LocalPlayer* player) {
     else set_swim_input(player, false);
 }
 
-void navigator::tick_route(LocalPlayer* player, BlockSource* region) {
+void Syntropy_navigation::tick_route(LocalPlayer* player, BlockSource* region) {
     if (selection_running && tick_selection(player, region)) return;
     if (!is_running()) return;
     if (!evading_mob && goal_reached(player, region)) {
@@ -483,18 +530,31 @@ void navigator::tick_route(LocalPlayer* player, BlockSource* region) {
         return;
     }
     if (goto_running) {
+        if (retry_origin && (player->onGround() || swim_contact)) {
+            const auto here = Syntropy_path::player_node(player, region, swimming_enabled());
+            if (std::abs(here.x-retry_origin->x) > 4 || std::abs(here.z-retry_origin->z) > 4 ||
+                std::abs(here.y-retry_origin->y) > 3) {
+                retry_origin.reset();
+                stalled_replans = 0;
+            }
+        }
         if (goto_pass == travel_pass::to_bank && player->onGround()) {
             auto bank = current_goal;
-            bank.type = pathfinder::goal_kind::dry_bank;
-            if (pathfinder::reached(bank, pathfinder::player_node(player, region), region, external_request.walk_on_shulkers)) {
+            bank.type = Syntropy_path::goal_kind::dry_bank;
+            if (Syntropy_path::reached(bank, Syntropy_path::player_node(player, region), region, external_request.walk_on_shulkers)) {
                 goto_pass = travel_pass::travel;
                 tried_bank = false;
                 current_path.clear();
                 force_recalc = true;
             }
         }
+        if (return_index && *return_index >= walked.size()) {
+            return_index.reset();
+            goto_pass = travel_pass::travel;
+            force_recalc = true;
+        }
         if (return_index && (player->onGround() || swim_contact) &&
-            pathfinder::player_node(player, region, swimming_enabled()) == walked[*return_index]) {
+            Syntropy_path::player_node(player, region, swimming_enabled()) == walked[*return_index]) {
             const auto& j = walked[*return_index];
             const auto p = player->getPos();
             if (std::hypot(p.x-j.x-.5f, p.z-j.z-.5f) < .30f) {
@@ -506,9 +566,17 @@ void navigator::tick_route(LocalPlayer* player, BlockSource* region) {
         remember_footing(player, region);
     }
     if (recovery_age > 0 && --recovery_age == 0) recovery_blocks.clear();
+    if (goto_running && !evading_mob && !mine_active && !place_active && !leaving_ledge &&
+        gap_phase == jump_phase::align && (player->onGround() || (swim_contact && !surfacing)) && check_tools(player)) {
+        force_recalc = true;
+        retry_delay = failure_count = terrain_retries = 0;
+        current_path.clear();
+        route_decision = "tools changed, comparing routes again";
+        publish_render_path();
+    }
     if (retry_delay > 0 && goto_running && force_recalc && current_path.unloaded_edge &&
         path_index >= current_path.steps.size() && retry_delay%4 == 0) {
-        if (pathfinder::chunk_has_terrain(region, *current_path.unloaded_edge, pathfinder::player_feet_y(player), active_dimension))
+        if (Syntropy_path::chunk_has_terrain(region, *current_path.unloaded_edge, Syntropy_path::player_feet_y(player), active_dimension))
             retry_delay = 0;
     }
     if (retry_delay > 0) {
@@ -519,16 +587,7 @@ void navigator::tick_route(LocalPlayer* player, BlockSource* region) {
     ++tick_counter;
     if (!current_path.found || force_recalc) {
         if (force_recalc) {
-            route_search.reset();
-            swim_join.reset();
-            route_to_join.reset();
-            // the continuation search runs while the player walks this segment
-            if (continuation_search && current_path.found && path_index >= current_path.steps.size() &&
-                continuation_search->matches(pathfinder::player_node(player, region, swimming_enabled()), current_goal))
-                route_search.emplace(std::move(*continuation_search));
-            continuation_search.reset();
-            checked_frontier.reset();
-            if (goto_pass != travel_pass::to_bank) goto_pass = return_index ? travel_pass::returning : travel_pass::travel;
+            prepare_recalculation(Syntropy_path::player_node(player, region, swimming_enabled()));
         }
         force_recalc = false;
         recalculate(player, region);
@@ -552,6 +611,8 @@ void navigator::tick_route(LocalPlayer* player, BlockSource* region) {
     }
     if (goto_running && !evading_mob && !mine_active && !place_active && !leaving_ledge && gap_phase == jump_phase::align) {
         if (path_changed_ahead(region)) {
+            route_decision = "terrain changed ahead";
+            retry_step(player);
             current_path.clear();
             force_recalc = true;
             inspect_at = 0;
@@ -567,24 +628,38 @@ void navigator::tick_route(LocalPlayer* player, BlockSource* region) {
         }
     }
     if (!step_still_valid(region, path_index)) {
+        route_decision = "next step changed";
         const auto blocked = current_path.steps[path_index].feet;
         recover(player, blocked);
         return;
     }
     if (goto_running && follow_flat_run(player, region)) return;
     const auto& step = current_path.steps[path_index];
-    if (step.type == pathfinder::step_kind::water_drop) {
+    if (step.type == Syntropy_path::step_kind::swim_up) {
+        const auto from = current_path.steps[path_index-1].feet;
+        if (breath_recovery && Syntropy_path::player_node(player, region, true) == from) {
+            stop_horizontal(player);
+            state = route_state::waiting;
+            route_decision = "catching breath before the climb";
+            return;
+        }
+        follow_water_climb(player, region);
+        return;
+    }
+    if (step.type == Syntropy_path::step_kind::water_drop) {
         follow_water_drop(player, current_path.steps[path_index-1].feet, step.feet);
         return;
     }
-    if (step.type == pathfinder::step_kind::gap_jump) {
+    if (step.type == Syntropy_path::step_kind::gap_jump) {
         follow_gap(player, current_path.steps[path_index-1].feet, step.feet);
         return;
     }
+    // losing water contact on a turn must not steer us back to the middle of the pool
+    if (goto_running && swim_contact) centered_index = path_index;
     const bool turning = is_direction_change(path_index);
     const bool smooth_turn = turning && (can_smooth_waypoint_turn(player, region, path_index) ||
         (goto_running && !evading_mob && player->onGround() && !swim_contact &&
-         (step.type == pathfinder::step_kind::walk || step.type == pathfinder::step_kind::diagonal) &&
+         (step.type == Syntropy_path::step_kind::walk || step.type == Syntropy_path::step_kind::diagonal) &&
          step.to_break.empty() && !step.has_place && step_still_valid(region, path_index) && segment_body_clear(player, region, step, true)));
     if (center_turns && turning && !smooth_turn && centered_index != path_index &&
         !(travelling_in_water(player))) {
@@ -616,7 +691,7 @@ void navigator::tick_route(LocalPlayer* player, BlockSource* region) {
             if (!step_still_needs_break(region, pos)) continue;
             obstruction = true;
             if ((!visible || (mine_active && mine_target == pos) || (!mine_active && swim_contact && pos.y>visible->y)) &&
-                pathfinder::mining_face(region, player->getEyePos(), pos, 4.25f)) visible = &pos;
+                Syntropy_path::mining_face(region, player->getEyePos(), pos, 4.25f)) visible = &pos;
         }
         if (obstruction) {
             stop_horizontal(player);
@@ -638,7 +713,7 @@ void navigator::tick_route(LocalPlayer* player, BlockSource* region) {
             if (!handle_break(player, region, pos)) return;
         }
     }
-    if (step.has_place && !pathfinder::is_safe_support(region->getBlock(step.to_place))) {
+    if (step.has_place && !Syntropy_path::shape_at(region, step.to_place, region->getBlock(step.to_place)).supports) {
         stop_horizontal(player);
         if (!placing_enabled()) {
             recover(player, step.feet);
@@ -656,21 +731,21 @@ void navigator::tick_route(LocalPlayer* player, BlockSource* region) {
     const auto p = player->getPos();
     const float dx = step.feet.x+0.5f-p.x, dz = step.feet.z+0.5f-p.z;
     const float distance = std::sqrt(dx*dx+dz*dz);
-    const float actual_y = player->aabbShape ? player->aabbShape->aabb.lower.y : static_cast<float>(pathfinder::player_feet_y(player));
-    const float target_y = pathfinder::standing_y(region, step.feet);
+    const float actual_y = player->aabbShape ? player->aabbShape->aabb.lower.y : static_cast<float>(Syntropy_path::player_feet_y(player));
+    const float target_y = Syntropy_path::standing_y(region, step.feet);
     const float vertical = std::abs(actual_y-target_y);
     const bool next_turn = path_index+1<current_path.steps.size() && is_direction_change(path_index+1);
     const bool next_smooth_turn = next_turn && can_smooth_waypoint_turn(player, region, path_index+1);
     const float tolerance = ((turning && !smooth_turn) || (next_turn && !next_smooth_turn)) ? 0.14f : 0.22f;
     const bool swim = travelling_in_water(player);
-    const bool water_node = step.type == pathfinder::step_kind::swim || (swim && pathfinder::surface_water(region, step.feet));
+    const bool water_node = step.type == Syntropy_path::step_kind::swim || (swim && Syntropy_path::surface_water(region, step.feet));
     const bool at_height = vertical <= .30f || (water_node && swim && vertical <= .72f);
     bool passed_in_water = false;
     if (goto_running && swim && water_node && at_height && path_index+1<current_path.steps.size()) {
         const auto from = current_path.steps[path_index-1].feet;
         const auto& next = current_path.steps[path_index+1];
-        if (from.y == step.feet.y && next.type == pathfinder::step_kind::swim && next.feet.y == step.feet.y &&
-            step.type == pathfinder::step_kind::swim && distance <= .62f) {
+        if (from.y == step.feet.y && next.type == Syntropy_path::step_kind::swim && next.feet.y == step.feet.y &&
+            step.type == Syntropy_path::step_kind::swim && distance <= .62f) {
             const float x = float(step.feet.x-from.x), z = float(step.feet.z-from.z), span = std::hypot(x, z);
             passed_in_water = span > .1f && (dx*x+dz*z)/span <= .25f && std::abs(dx*z-dz*x)/span <= .42f &&
                 step_still_valid(region, path_index+1) && segment_body_clear(player, region, next);
@@ -694,7 +769,7 @@ void navigator::tick_route(LocalPlayer* player, BlockSource* region) {
         }
         if (goto_running && swim && path_index<current_path.steps.size()) {
             const auto& next = current_path.steps[path_index];
-            if (next.type == pathfinder::step_kind::swim && step_still_valid(region, path_index) && segment_body_clear(player, region, next)) {
+            if (next.type == Syntropy_path::step_kind::swim && step_still_valid(region, path_index) && segment_body_clear(player, region, next)) {
                 const float sx = next.feet.x+.5f-p.x, sz = next.feet.z+.5f-p.z;
                 const float length = std::hypot(sx, sz);
                 if (length > .01f) {
@@ -719,19 +794,24 @@ void navigator::tick_route(LocalPlayer* player, BlockSource* region) {
         return;
     }
     const float remaining = distance+vertical;
-    if (last_waypoint_distance-remaining < 0.003f) ++stuck_ticks;
-    else stuck_ticks = 0;
-    last_waypoint_distance = remaining;
+    if (last_waypoint_distance-remaining < .015f) ++stuck_ticks;
+    else {
+        stuck_ticks = 0;
+        last_waypoint_distance = remaining;
+    }
     if (stuck_ticks > 35) {
         recover(player, step.feet);
         return;
     }
-    // Bedrock queues ground jumps, keep jump held through takeoff
+    // bedrock queues ground jumps, keep jump held through takeoff
     // start close enough to reach the face while still rising
     const bool step_jump = !swim && target_y>actual_y+.60f && player->onGround() && distance <= .97f;
     const bool rise_in_water = !goto_running && swim && (!water_node || actual_y<target_y+.08f);
     set_jump_input(player, step_jump || rise_in_water);
-    if (step_jump) player->jumpFromGround();
+    if (step_jump && !jump_delay) {
+        player->jumpFromGround();
+        jump_delay = 7;
+    }
     const float speed = external_request.speed;
 
     const bool sprint_travel = sprinting_enabled() && !swim;
@@ -753,11 +833,11 @@ void navigator::tick_route(LocalPlayer* player, BlockSource* region) {
     state = route_state::moving;
 }
 
-std::optional<Vec2<float>> navigator::camera_target(LocalPlayer* player) const {
+std::optional<Vec2<float>> Syntropy_navigation::camera_target(LocalPlayer* player) const {
     if (!follows_camera() || !player || !Game::canUseMoveKeys() ||
         external_suspended || (selection_running && selection_paused) || resyncing) return {};
-    if (native_miner::current() == &miner) return miner.aim();
-    if (mine_active) return player->getEyePos().CalcAngle(pathfinder::face_point(mine_target, mine_face));
+    if (Syntropy_miner::current() == &miner) return miner.aim();
+    if (mine_active) return player->getEyePos().CalcAngle(Syntropy_path::face_point(mine_target, mine_face));
     if (action_aim) return action_rotation;
     if (surfacing && swim_contact && player->rotation)
         return Vec2<float>{movement_intent_active ? -18.f : -55.f,
@@ -766,7 +846,7 @@ std::optional<Vec2<float>> navigator::camera_target(LocalPlayer* player) const {
     return {};
 }
 
-void navigator::on_send_packet(Packet* packet, bool& cancel) {
+void Syntropy_navigation::on_send_packet(Packet* packet, bool& cancel) {
     (void)cancel;
     if (!moving_enabled() || (!Game::canUseMoveKeys() && !selection_running && !mine_active && !task_background_input()) || packet == nullptr ||
         packet->getId() != PacketID::PlayerAuthInput)
@@ -832,7 +912,7 @@ void navigator::on_send_packet(Packet* packet, bool& cancel) {
         auth->mInputData.set(input_up, true);
 }
 
-void navigator::shutdown() {
+void Syntropy_navigation::shutdown() {
     if (is_running()) stop_route();
     std::lock_guard queue_lock(selection_command_mutex);
     selection_commands.clear();
@@ -846,5 +926,7 @@ void navigator::shutdown() {
     checkpoint.reset();
     passed_segments.clear();
     render_steps.clear();
+    render_distances.clear();
+    render_active.store(0, std::memory_order_relaxed);
     goal_ended = -1.;
 }

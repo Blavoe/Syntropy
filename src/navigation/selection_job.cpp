@@ -1,4 +1,4 @@
-#include "navigator.h"
+#include "syntropy_navigation.h"
 
 #include <chrono>
 #include <cmath>
@@ -15,19 +15,19 @@ bool matches_fill_block(ItemStack* stack, const std::string& block) {
            selection::block_name(stack->item.get()->getrawName()) == block;
 }
 
-// Bedrock also returns air for chunks it hasn't loaded.
+// air alone doesnt prove the chunk is loaded
 class observed_chunks {
 public:
     observed_chunks(BlockSource* region, LocalPlayer* player, int dim) : region(region), dimension(dim) {
         const auto p = player->getPos();
-        seen[{pathfinder::chunk_of(int(std::floor(p.x))), pathfinder::chunk_of(int(std::floor(p.z)))}] = true;
-        player_y = pathfinder::player_feet_y(player);
+        seen[{Syntropy_path::chunk_of(int(std::floor(p.x))), Syntropy_path::chunk_of(int(std::floor(p.z)))}] = true;
+        player_y = Syntropy_path::player_feet_y(player);
     }
 
     bool can_confirm_air(const BlockPos& pos) {
-        const auto key = std::pair{pathfinder::chunk_of(pos.x), pathfinder::chunk_of(pos.z)};
+        const auto key = std::pair{Syntropy_path::chunk_of(pos.x), Syntropy_path::chunk_of(pos.z)};
         if (const auto it = seen.find(key); it != seen.end()) return it->second;
-        const bool loaded = pathfinder::chunk_has_terrain(region, pos, player_y, dimension);
+        const bool loaded = Syntropy_path::chunk_has_terrain(region, pos, player_y, dimension);
         seen.emplace(key, loaded);
         return loaded;
     }
@@ -39,26 +39,26 @@ private:
 };
 }
 
-void navigator::begin_selection(LocalPlayer* player, const selection::clear_options& options,
+void Syntropy_navigation::begin_selection(LocalPlayer* player, const selection::clear_options& options,
                                 bool fill, const std::string& requested) {
     const auto& box = options.box;
     if (fill) {
         int slot = 0;
         while (slot < 36 && !matches_fill_block(inventory_util::getItem(slot), requested)) ++slot;
         if (slot == 36) {
-            Game::DisplayClientMessage("[Syntropy] block missing from inventory, use a block ID like #sel fill cobblestone");
+            Game::DisplayClientMessage("block missing from inventory, use a block ID like #sel fill cobblestone");
             return;
         }
     }
     navigation_request request;
-    request.goal = pathfinder::make_interact_goal(world_pos(box.at(0, !fill)), 4.f);
+    request.goal = Syntropy_path::make_interact_goal(world_pos(box.at(0, !fill)), 4.f);
     request.break_blocks = true;
     request.place_blocks = false;
     request.sprint = false;
     request.smooth_waypoint_execution = true;
 
     if (!request_navigation(this, request)) {
-        Game::DisplayClientMessage("[Syntropy] couldn't reserve navigation");
+        Game::DisplayClientMessage("couldnt reserve navigation");
         return;
     }
     selection_box = box;
@@ -85,11 +85,11 @@ void navigator::begin_selection(LocalPlayer* player, const selection::clear_opti
     selection_audit_sweeps = selection_repair_passes = 0;
     selection_scan_reads = selection_reopened = selection_peak_micros = 0;
     selection_status = fill ? "filling with "+requested : "clearing selection";
-    Game::DisplayClientMessage("[Syntropy] %s | %zu blocks, use #sel cancel to stop",
+    Game::DisplayClientMessage("%s | %zu blocks, use #sel cancel to stop",
                                selection_status.c_str(), selection_cells.size());
 }
 
-void navigator::finish_selection(const std::string& message) {
+void Syntropy_navigation::finish_selection(const std::string& message) {
     selection_status = message+" | confirmed "+std::to_string(selection_done)+"/"+std::to_string(selection_cells.size());
     selection_running = false;
     selection_executing = false;
@@ -99,11 +99,11 @@ void navigator::finish_selection(const std::string& message) {
         selection_render_target.reset();
     }
     if (external_owner == this) stop_route();
-    Game::DisplayClientMessage("[Syntropy] %s", selection_status.c_str());
-    Game::DisplayClientMessage("[Syntropy] %s", selection_diagnostics().c_str());
+    Game::DisplayClientMessage("%s", selection_status.c_str());
+    Game::DisplayClientMessage("%s", selection_diagnostics().c_str());
 }
 
-void navigator::set_selection_cell(std::size_t index, cell_state value) {
+void Syntropy_navigation::set_selection_cell(std::size_t index, cell_state value) {
     auto& previous = selection_cells[index];
     if (previous == value) return;
     if (previous == cell_state::observed_complete) {
@@ -114,14 +114,14 @@ void navigator::set_selection_cell(std::size_t index, cell_state value) {
     previous = value;
 }
 
-std::string navigator::selection_diagnostics() const {
+std::string Syntropy_navigation::selection_diagnostics() const {
     const auto deferred = std::size_t(std::count(selection_cells.begin(), selection_cells.end(), cell_state::deferred));
     return "pending="+std::to_string(selection_cells.size()-selection_done-deferred)+
         " deferred="+std::to_string(deferred)+" scan_reads="+std::to_string(selection_scan_reads)+
         " audits="+std::to_string(selection_audit_sweeps)+" repairs="+std::to_string(selection_repair_passes)+
         " reopened="+std::to_string(selection_reopened)+" selector_peak_us="+std::to_string(selection_peak_micros);
 }
-void navigator::selection_action_blocked(LocalPlayer* p) {
+void Syntropy_navigation::selection_action_blocked(LocalPlayer* p) {
     if (!selection_executing) {
         if (path_index<current_path.steps.size()) recover(p, current_path.steps[path_index].feet);
         else {
@@ -136,9 +136,9 @@ void navigator::selection_action_blocked(LocalPlayer* p) {
     selection_status = "pending, action unsafe, block protected or change unconfirmed";
 }
 
-bool navigator::selection_place(LocalPlayer* p, BlockSource* region, const BlockPos& pos) {
+bool Syntropy_navigation::selection_place(LocalPlayer* p, BlockSource* region, const BlockPos& pos) {
     Block* block = region->getBlock(pos);
-    if (pathfinder::normalized_block_name(block) == selection_block) return true;
+    if (Syntropy_path::normalized_block_name(block) == selection_block) return true;
     if (!place_active || !(place_target == pos)) {
         reset_action(p);
         place_active = true;
@@ -153,6 +153,15 @@ bool navigator::selection_place(LocalPlayer* p, BlockSource* region, const Block
         return false;
     }
     int slot = -1, source = -1, empty = -1;
+    if (awaiting_tool) {
+        // dont send another swap while the first pair of cells is still settling
+        if (inventory_util::stack_at(tool_slot) != tool_swap_source ||
+            inventory_util::stack_at(tool_source_slot) != tool_swap_destination) {
+            if (--swap_wait <= 0) finish_selection("job incomplete, inventory didnt apply the fill block move");
+            return false;
+        }
+        awaiting_tool = false;
+    }
     for (int i = 0; i < 36; ++i) {
         auto* stack = inventory_util::getItem(i);
         if (i < 9 && (!inventory_util::isValid(stack) || stack->mCount == 0)) empty = i;
@@ -165,30 +174,40 @@ bool navigator::selection_place(LocalPlayer* p, BlockSource* region, const Block
         }
     }
     if (slot < 0) {
-        if (swap_wait > 0) {
-            --swap_wait;
-            return false;
-        }
         if (source >= 9 && empty >= 0) {
-            inventory_util::swap_item(uint8_t(source), uint8_t(empty));
-            swap_wait = 10;
+            tool_source_slot = source;
+            tool_slot = empty;
+            tool_swap_source = inventory_util::stack_at(source);
+            tool_swap_destination = inventory_util::stack_at(empty);
+            awaiting_tool = inventory_util::swap_item(uint8_t(source), uint8_t(empty));
+            swap_wait = 40;
+            if (!awaiting_tool) finish_selection("job incomplete, cant move the fill blocks");
             return false;
         }
         finish_selection(source < 0 ? "out of fill blocks" : "need an empty hotbar slot for the fill blocks");
         return false;
     }
     if (original_slot < 0 && p->playerInventory) original_slot = p->playerInventory->selectedSlot;
-    inventory_util::switch_slot(uint8_t(slot));
-    if (player_util::selected_slot_server_side != uint32_t(slot)) inventory_util::send_mob_equipment(uint16_t(slot));
-    aim_at(p, pos);
+    if (!place_hand.begin(slot)) {
+        selection_action_blocked(p);
+        return false;
+    }
+    const auto hand = place_hand.poll();
+    if (hand == inventory_util::hand_state::changed) original_slot = -1;
+    if (hand == inventory_util::hand_state::changed || hand == inventory_util::hand_state::failed) {
+        selection_action_blocked(p);
+        return false;
+    }
     state = route_state::placing;
+    if (hand != inventory_util::hand_state::ready) return false;
+    aim_at(p, pos);
     if (player_util::try_place_block(pos)) p->swing();
     ++action_attempts;
     confirm_ticks = 10;
     return false;
 }
 
-bool navigator::tick_selection(LocalPlayer* p, BlockSource* region) {
+bool Syntropy_navigation::tick_selection(LocalPlayer* p, BlockSource* region) {
     if (!selection_running) return false;
 
     const auto began = std::chrono::steady_clock::now();
@@ -214,7 +233,7 @@ bool navigator::tick_selection(LocalPlayer* p, BlockSource* region) {
         finish_selection("job incomplete, navigation failed");
         return true;
     }
-    auto matches = [&](Block* b) { return selection_fill ? pathfinder::normalized_block_name(b) == selection_block : pathfinder::is_air_like(b); };
+    auto matches = [&](Block* b) { return selection_fill ? Syntropy_path::normalized_block_name(b) == selection_block : Syntropy_path::is_air_like(b); };
     if (!selection_has_target) {
         stop_horizontal(p);
 
@@ -224,7 +243,7 @@ bool navigator::tick_selection(LocalPlayer* p, BlockSource* region) {
         const bool auditing = selection_verify || selection_layer_audit;
         if (!auditing && selection_mode == selection::visit_order::nearest) {
             const auto eye = p->getPos();
-            const selection::position feet{int(std::floor(eye.x)), pathfinder::player_feet_y(p), int(std::floor(eye.z))};
+            const selection::position feet{int(std::floor(eye.x)), Syntropy_path::player_feet_y(p), int(std::floor(eye.z))};
             if (!last_order_position || feet != *last_order_position) {
                 auto distance = [&](std::size_t i) {
                     const auto cell = selection_box.at(i, true);
@@ -245,7 +264,7 @@ bool navigator::tick_selection(LocalPlayer* p, BlockSource* region) {
             const auto pos = world_pos(selection_box.at(cell_index, !selection_fill));
             auto* b = region->getBlock(pos);
             ++selection_scan_reads;
-            if (pathfinder::is_air_like(b) && !observed.can_confirm_air(pos)) {
+            if (Syntropy_path::is_air_like(b) && !observed.can_confirm_air(pos)) {
                 set_selection_cell(cell_index, cell_state::deferred);
                 continue;
             }
@@ -255,7 +274,7 @@ bool navigator::tick_selection(LocalPlayer* p, BlockSource* region) {
             }
 
             if (auditing) set_selection_cell(cell_index, cell_state::pending);
-            if (!b || !b->blockLegacy || pathfinder::is_protected(b) || pathfinder::is_dangerous(b)) {
+            if (!b || !b->blockLegacy || Syntropy_path::is_protected(b) || Syntropy_path::is_dangerous(b)) {
                 set_selection_cell(cell_index, cell_state::deferred);
                 continue;
             }
@@ -329,7 +348,7 @@ bool navigator::tick_selection(LocalPlayer* p, BlockSource* region) {
                 }
                 last_order_position.reset();
                 selection_status = "fixing changes found during verification";
-                Game::DisplayClientMessage("[Syntropy] verification found unfinished work: %s", selection_diagnostics().c_str());
+                Game::DisplayClientMessage("verification found unfinished work: %s", selection_diagnostics().c_str());
                 return true;
             }
             if (selection_done == selection_cells.size()) {
@@ -353,7 +372,7 @@ bool navigator::tick_selection(LocalPlayer* p, BlockSource* region) {
     auto* block = region->getBlock(target);
     if (matches(block)) {
         stop_horizontal(p);
-        if (pathfinder::is_air_like(block) && !observed_chunks(region, p, selection_dimension).can_confirm_air(target)) {
+        if (Syntropy_path::is_air_like(block) && !observed_chunks(region, p, selection_dimension).can_confirm_air(target)) {
             reset_action(p);
             set_selection_cell(selection_target, cell_state::deferred);
             selection_has_target = false;
@@ -373,7 +392,7 @@ bool navigator::tick_selection(LocalPlayer* p, BlockSource* region) {
     }
     selection_stable = 0;
     if (++selection_target_ticks > 1200) {
-        Game::DisplayClientMessage("[Syntropy] timed out at block %d, %d, %d (state %d)", target.x, target.y, target.z, int(state));
+        Game::DisplayClientMessage("timed out at block %d, %d, %d (state %d)", target.x, target.y, target.z, int(state));
         stop_horizontal(p);
         reset_action(p);
         set_selection_cell(selection_target, cell_state::deferred);
@@ -390,30 +409,30 @@ bool navigator::tick_selection(LocalPlayer* p, BlockSource* region) {
     }
     stop_horizontal(p);
     selection_executing = true;
-    if (selection_fill && pathfinder::is_replaceable(region, target, block)) selection_place(p, region, target);
+    if (selection_fill && Syntropy_path::is_replaceable(region, target, block)) selection_place(p, region, target);
     else handle_break(p, region, target);
     selection_executing = false;
     return true;
 }
 
-bool navigator::can_work_here(LocalPlayer* player, BlockSource* region, const BlockPos& target) const {
+bool Syntropy_navigation::can_work_here(LocalPlayer* player, BlockSource* region, const BlockPos& target) const {
     if (!player->onGround()) return false;
     const auto eye = player->getPos();
-    const int feet = pathfinder::player_feet_y(player);
+    const int feet = Syntropy_path::player_feet_y(player);
     if (int(std::floor(eye.x)) == target.x && int(std::floor(eye.z)) == target.z &&
         target.y >= feet-1 && target.y <= feet+1) {
         if (selection_fill || target.y != feet-1) return false;
         const auto below = target.add(0, -1, 0);
-        if (!pathfinder::shape_at(region, below, region->getBlock(below)).supports) return false;
+        if (!Syntropy_path::shape_at(region, below, region->getBlock(below)).supports) return false;
     }
-    return pathfinder::can_interact(region, eye, target, 4.25f);
+    return Syntropy_path::can_interact(region, eye, target, 4.25f);
 }
 
-void navigator::approach_work(const BlockPos& target) {
+void Syntropy_navigation::approach_work(const BlockPos& target) {
     // the work stance needs headroom and a clear ray to the target
     selection_repositioning = true;
-    current_goal = pathfinder::make_interact_goal(target, 4.25f);
-    current_goal.type = pathfinder::goal_kind::work;
+    current_goal = Syntropy_path::make_interact_goal(target, 4.25f);
+    current_goal.type = Syntropy_path::goal_kind::work;
     external_request.goal = current_goal;
     force_recalc = true;
     retry_delay = failure_count = recovery_count = 0;

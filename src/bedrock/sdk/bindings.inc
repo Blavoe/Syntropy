@@ -21,6 +21,8 @@
     {&Addresses::NetworkItemStackDescriptor_Constructor, "NetworkItemStackDescriptor_Constructor", Kind::Call, "E8 ? ? ? ? 48 8D ? ? 4C 3B ? 74 ? 48 8B ? ? 48 C7 45 8F"},
     {&Addresses::PacketSenderVTable, "PacketSenderVTable", Kind::Relative, "48 8D 05 ? ? ? ? 48 8B 5C 24 ? 48 89 06 33 C0 48"},
     {&Addresses::PlayerVTable, "PlayerVTable", Kind::Relative, "48 8D 05 ? ? ? ? 48 89 01 B8 ? ? ? ? 8D 50 FA 44 8D 48 ? 44 8D 40 ? 66 89 44 ? ? E8 ? ? ? ? 48 8B 8B"},
+    {&Addresses::Potion_getDisplayName, "Potion_getDisplayName", Kind::Direct, "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 D9 48 81 EC B0 00 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 1F 45 8B F8 48 8B F2 4C 8B E1 48 89 55 A7 45 33 ED 48 8D 55 FF E8 ? ? ? ?"},
+    {&Addresses::String_construct, "String_construct", Kind::Direct, "40 53 48 83 EC 20 33 C0 0F 57 C0 0F 11 01 48 89 41 10 48 8B D9 48 89 41 18 E8 ? ? ? ? 48 8B C3 48 83 C4 20 5B C3"},
     {&Addresses::Tessellator_begin, "Tessellator_begin", Kind::Direct, "48 89 5C 24 ? 56 48 83 EC ? 80 B9 ? ? ? ? ? 45 0F B6"},
     {&Addresses::Tessellator_color, "Tessellator_color", Kind::Direct, "80 b9 ? ? ? ? ? 4c 8b c1 75"},
     {&Addresses::Tessellator_vertex, "Tessellator_vertex", Kind::Direct, "40 57 48 81 EC ? ? ? ? 0F 29 7C ? ? 48 8B 05 ? ? ? ? 48 33 C4 48 89 44 24 ? 8B 81"},

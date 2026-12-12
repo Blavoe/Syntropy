@@ -1,12 +1,13 @@
 #pragma once
 
-#include "native_miner.h"
-#include "pathfinder.h"
+#include "syntropy_miner.h"
+#include "syntropy_path.h"
 #include "selection.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <deque>
 #include <mutex>
@@ -14,12 +15,13 @@
 #include <utility>
 #include <vector>
 
-class navigator {
-    navigator() = default;
+class Syntropy_navigation {
+    Syntropy_navigation() = default;
 public:
     enum class navigation_status { idle, running, reached, blocked, failed, paused };
+    // the owner keeps its work rules even when a new route is needed
     struct navigation_request {
-        pathfinder::path_goal goal;
+        Syntropy_path::path_goal goal;
         float speed = 0.80f;
         bool break_blocks = false;
         bool place_blocks = false;
@@ -47,7 +49,7 @@ public:
     static bool intercept_selection_command(const std::string& message);
     void on_selection_client_update();
     bool command_task_active() const { return selection_running || goto_running; }
-    static navigator* get();
+    static Syntropy_navigation* get();
     bool is_running() const { return active.load(); }
     void shutdown();
     void on_save_config(void* conf);
@@ -61,7 +63,7 @@ public:
 
 private:
     std::atomic_bool active{false}, goto_running{false};
-    bool goto_approximate = false, goto_parkour = false, goto_water_drop = false;
+    bool goto_parkour = false, goto_water_drop = false;
     BlockPos goto_requested{};
     void finish_go_to(LocalPlayer* player, bool reached);
     void clear_route_history();
@@ -81,6 +83,7 @@ private:
     void camera_command(const std::vector<std::string>& words);
     void checkpoint_command(const std::vector<std::string>& words, LocalPlayer* player);
     void visual_command(const std::vector<std::string>& words);
+    void render_command(const std::vector<std::string>& words);
     std::uintptr_t selection_world = 0;
     int selection_dimension = -1;
     std::atomic_bool selection_running{false};
@@ -129,12 +132,16 @@ private:
         failed
     };
 
-    pathfinder core;
-    pathfinder::search_result current_path;
-    pathfinder::path_goal current_goal;
+    Syntropy_path::search_result current_path;
+    Syntropy_path::path_goal current_goal;
 
     mutable std::mutex render_mutex;
-    std::vector<pathfinder::path_step> render_steps;
+    struct render_node {
+        BlockPos feet;
+        Syntropy_path::step_kind type;
+        bool has_break = false, has_place = false;
+    };
+    std::vector<render_node> render_steps;
     std::vector<float> render_distances; // signed distance along the path, zero at the last node
     // advance the fade cursor even while a replacement route is being planned
     std::atomic<std::size_t> render_active{1};
@@ -168,7 +175,8 @@ private:
     void reset_action(LocalPlayer* player);
     void aim_at(LocalPlayer* player, const BlockPos& pos);
 
-    bool render_path = true;
+    // the master switch hides every overlay without changing the saved route style
+    bool render_enabled = true, render_path = true;
     bool neon = true, arrows = true, glow = true, fade_visited = true, destination_pin = true;
     struct passed_segment { BlockPos from, to; double time; float distance; };
     std::deque<passed_segment> passed_segments;
@@ -181,6 +189,7 @@ private:
     bool allow_parkour = true;
     bool allow_water_drop = false;
     int search_chunks = 6, goto_chunks = 6;
+    int goto_node_limit = 524288;
     bool leaving_ledge = false;
     int drop_ticks = 0;
     void follow_water_drop(LocalPlayer* player, const BlockPos& from, const BlockPos& pool);
@@ -193,15 +202,26 @@ private:
     Vec2<float> water_drift{}, water_travel{};
     bool coasting_in_water = false;
     bool swim_input_owned = false, surfacing = false;
-    int swim_stall_ticks = 0;
+    int swim_stall_ticks = 0, breath_recovery = 0, submerged_ticks = 0;
+    std::uint64_t last_water_warning = 0, last_cut_warning = 0;
+    void follow_water_climb(LocalPlayer* player, BlockSource* region);
     float best_swim_height = 0.f, swim_target_y = 0.f;
     std::optional<BlockPos> swim_exit;
     float best_exit_distance = 0.f;
-    std::optional<pathfinder::path_search> route_search, swim_join;
-    std::optional<pathfinder::search_result> route_to_join;
+    std::optional<Syntropy_path::path_search> route_search, swim_join;
+    std::optional<Syntropy_path::search_result> route_to_join;
+    std::optional<Syntropy_path::path_search> walking_search;
+    std::optional<Syntropy_path::search_result> mining_candidate;
+    Syntropy_path::path_goal mining_goal;
+    Syntropy_path::search_statistics last_search_stats{}, last_walk_stats{};
+    std::string route_decision = "not planned";
+    bool following_prefix = false;
+    std::optional<std::chrono::steady_clock::time_point> search_deadline;
+    float search_time_left();
+    void prepare_recalculation(const BlockPos& here);
     enum class travel_pass { travel, returning, to_bank };
     travel_pass goto_pass = travel_pass::travel;
-    std::vector<pathfinder::water_crossing> failed_crossings;
+    std::vector<Syntropy_path::water_crossing> failed_crossings;
     struct crossing_progress {
         BlockPos from, to;
         float best_remaining;
@@ -214,8 +234,29 @@ private:
     void leave_crossing(LocalPlayer* player, const BlockPos& from, const BlockPos& to);
     std::deque<BlockPos> walked;
     std::deque<BlockPos> recent_footsteps, exhausted_ends;
-    struct failed_step { BlockPos from, to; std::array<std::string, 3> terrain; };
+    struct failed_step { BlockPos from, to; std::array<std::string, 3> terrain; std::uint64_t until; };
     std::deque<failed_step> failed_steps;
+    struct failed_cut {
+        BlockPos pos;
+        std::string block;
+        inventory_util::stack_snapshot tool;
+        int slot;
+        std::uint64_t until;
+    };
+    std::deque<failed_cut> failed_cuts;
+    std::uint64_t navigation_ticks = 0;
+    std::array<int, 36> inventory_ids{};
+    int inventory_slot = -1;
+    std::uint64_t inventory_check = 0;
+    bool check_tools(LocalPlayer* player);
+    void retry_step(LocalPlayer* player);
+    int pending_tool_slot = -1;
+    inventory_util::stack_snapshot pending_tool{};
+    int jump_delay = 0;
+    int terrain_retries = 0;
+    int stalled_replans = 0;
+    std::optional<BlockPos> retry_origin;
+    void remember_failed_cut(const BlockPos& pos);
     struct closed_branch { BlockPos entry, tip; int dx, dz; };
     std::deque<closed_branch> closed_branches;
     std::optional<std::size_t> return_index;
@@ -225,9 +266,9 @@ private:
     void remember_footing(LocalPlayer* player, BlockSource* region);
     bool plan_return(BlockSource* region, bool require_fork);
     void record_return();
-    pathfinder::search_options go_to_options(bool allow_mining, bool avoid_closed_branches = true) const;
-    bool useful_open_route(const pathfinder::search_result& path, const pathfinder::path_goal& goal) const;
-    std::optional<pathfinder::path_search> continuation_search;
+    Syntropy_path::search_options go_to_options(bool allow_mining, bool avoid_closed_branches = true) const;
+    bool useful_open_route(const Syntropy_path::search_result& path, const Syntropy_path::path_goal& goal) const;
+    std::optional<Syntropy_path::path_search> continuation_search;
     std::optional<BlockPos> checked_frontier;
     std::size_t inspect_at = 0;
     bool path_changed_ahead(BlockSource* region);
@@ -238,21 +279,25 @@ private:
     bool travelling_in_water(LocalPlayer* player) const;
     mob_avoidance::mob_contacts nearby_mobs;
     int ticks_to_mob_scan = 0;
-    bool evading_mob = false, mob_read_warning = false;
-    bool handle_mobs(LocalPlayer* player, BlockSource* region);
+    bool evading_mob = false, mob_read_warning = false, mob_escape_blocked_warning = false;
+    int mob_escape_retry_ticks = 0;
+    bool handle_mobs(LocalPlayer* player, BlockSource* region, bool underwater);
     void set_swim_input(LocalPlayer* player, bool ascend);
     void steer_swim(LocalPlayer* player, float dx, float dz, float limit, bool brake, float pitch = 0.f);
     void maintain_swim(LocalPlayer* player, BlockSource* region);
     void wait_for_plan(LocalPlayer* player, BlockSource* region);
-    std::optional<pathfinder::search_result> search_route(LocalPlayer* player, BlockSource* region,
-                                                    const pathfinder::path_goal& goal, bool allow_mining);
+    std::optional<Syntropy_path::search_result> search_route(LocalPlayer* player, BlockSource* region,
+                                                    const Syntropy_path::path_goal& goal, bool allow_mining);
+    std::optional<Syntropy_path::search_result> compare_walking_route(BlockSource* region,
+        const Syntropy_path::path_goal& goal, Syntropy_path::search_result route, float remaining_ms);
 
-    pathfinder::search_options planning_options() const;
+    Syntropy_path::search_options planning_options() const;
     void set_jump_input(LocalPlayer* player, bool pressed);
     void follow_gap(LocalPlayer* player, const BlockPos& from, const BlockPos& to);
     bool surface_before_planning(LocalPlayer* player, BlockSource* region);
     bool sprint = true;
     int search_budget_ms = 4;
+    int search_node_limit = 524288;
     int retry_delay = 0;
     int failure_count = 0;
     int recovery_count = 0;
@@ -269,7 +314,10 @@ private:
     int tool_slot = -1;
     int mining_item_id = 0;
     bool awaiting_tool = false;
+    int tool_source_slot = -1;
+    inventory_util::stack_snapshot tool_swap_source{}, tool_swap_destination{};
     bool place_active = false;
+    inventory_util::hotbar_handoff place_hand;
     BlockPos place_target{0, 0, 0};
     int swap_wait = 0;
     std::atomic<int> render_state{0};
@@ -323,7 +371,7 @@ private:
     BlockPos mine_target{0, 0, 0};
     std::uint8_t mine_face = 1;
     bool mine_active = false;
-    native_miner miner;
+    Syntropy_miner miner;
 
     void publish_render_path();
     bool recalculate(LocalPlayer* player, BlockSource* region);
@@ -339,12 +387,12 @@ private:
     void reset_rubberband_tracking();
     void begin_rubberband_resync(LocalPlayer* player);
     bool tick_rubberband_guard(LocalPlayer* player);
-    bool segment_body_clear(LocalPlayer* player, BlockSource* region, const pathfinder::path_step& step, bool dry_turn = false) const;
+    bool segment_body_clear(LocalPlayer* player, BlockSource* region, const Syntropy_path::path_step& step, bool dry_turn = false) const;
     bool handle_break(LocalPlayer* player, BlockSource* region, const BlockPos& pos);
     bool ensure_obsidian(LocalPlayer* player, int& out_slot);
     bool handle_place(LocalPlayer* player, BlockSource* region, const BlockPos& pos);
     void restore_slot(LocalPlayer* player);
 
     uint8_t face_toward_player(LocalPlayer* player, const BlockPos& pos) const;
-    void render_step(const pathfinder::path_step& step, bool active) const;
+    void render_step(const render_node& step, bool active) const;
 };

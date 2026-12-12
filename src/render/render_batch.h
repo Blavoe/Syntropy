@@ -12,7 +12,7 @@ struct rgba {
 
 namespace render_batch {
 struct colored_vertex { Vec3<float> pos; rgba color; };
-extern Vec3<float> origin;
-extern std::vector<colored_vertex> quad3d_render_list, line3d_render_list;
+extern thread_local Vec3<float> origin;
+extern thread_local std::vector<colored_vertex> quad3d_render_list, line3d_render_list;
 void draw_box3d_filled(const AABB& box, const rgba& fill, const rgba& outline);
 }

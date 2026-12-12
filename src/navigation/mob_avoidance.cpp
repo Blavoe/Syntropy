@@ -1,5 +1,5 @@
 #include "mob_avoidance.h"
-#include "pathfinder.h"
+#include "syntropy_path.h"
 
 #include <algorithm>
 #include <cmath>
@@ -77,7 +77,7 @@ bool mob_avoidance::sample(LocalPlayer* player, int dimension, mob_contacts& res
         result.push_back({feet, radius});
     }
 
-    // A powered creeper can outrank a closer spider because its danger radius is larger.
+    // a charged creeper can matter more than the closest mob
     if (result.size() > max_tracked_mobs) {
         const auto margin = [&](const mob_contact& contact) {
             const auto& feet = contact.feet;
@@ -104,12 +104,11 @@ float mob_avoidance::risk(BlockSource* region, const mob_contacts& mobs, const V
         const float danger = (reach - std::sqrt(distance_sq)) * .25f;
         if (danger <= worst) continue;
 
-        // Don't let a mob on the other side of a wall veto an otherwise usable path.
-        // Only the immediate overlap gets a free pass on the line-of-sight test.
+        // walls block distant threats, direct overlap still counts without a clear ray
         const BlockPos torso{int(std::floor(mob.feet.x)), int(std::floor(mob.feet.y + 1.f)),
                              int(std::floor(mob.feet.z))};
         if (distance_sq > .25f &&
-            !pathfinder::can_interact(region, feet.add(0.f, 1.f, 0.f), torso, reach + 1.5f)) continue;
+            !Syntropy_path::can_interact(region, feet.add(0.f, 1.f, 0.f), torso, reach + 1.5f)) continue;
         worst = danger;
     }
     return worst;

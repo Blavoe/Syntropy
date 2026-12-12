@@ -1,8 +1,8 @@
-#include "navigator.h"
+#include "syntropy_navigation.h"
 #include <cmath>
 #include <limits>
 
-void navigator::set_path_sprinting(LocalPlayer* player, bool active) {
+void Syntropy_navigation::set_path_sprinting(LocalPlayer* player, bool active) {
     if (!player) return;
     const bool shouldSprint = active && sprinting_enabled();
     sprint_intent = shouldSprint;
@@ -16,7 +16,7 @@ void navigator::set_path_sprinting(LocalPlayer* player, bool active) {
         player->setSprinting(shouldSprint);
 }
 
-void navigator::set_jump_input(LocalPlayer* player, bool pressed) {
+void Syntropy_navigation::set_jump_input(LocalPlayer* player, bool pressed) {
     if (!pressed && !jump_input_owned) return;
     if (auto* input = player ? player->getMoveInputComponent() : nullptr) {
         const bool physical = input->mRawInputState.mJumpDown || input->mRawInputState.mJumpInputCurrentlyDown;
@@ -27,50 +27,61 @@ void navigator::set_jump_input(LocalPlayer* player, bool pressed) {
     jump_input_owned = pressed;
 }
 
-bool navigator::travelling_in_water(LocalPlayer* player) const {
+bool Syntropy_navigation::travelling_in_water(LocalPlayer* player) const {
     return swimming_enabled() && (goto_running ? swim_contact.has_value() : player->isInWater());
 }
 
-bool navigator::handle_mobs(LocalPlayer* player, BlockSource* region) {
-    // Mob positions don't need a full scan on every frame. The hazard checks
-    // between scans still use the last sample, including while moving.
-    constexpr int mob_scan_interval = 3;
+bool Syntropy_navigation::handle_mobs(LocalPlayer* player, BlockSource* region, bool underwater) {
+    // keep the last mob sample between scans so movement still checks the same danger
+    constexpr int mob_scan_interval = 2;
     const bool scan = ticks_to_mob_scan == 0;
     mob_avoidance::mob_contacts previous;
     if (scan) {
         previous.swap(nearby_mobs);
         if (!mob_avoidance::sample(player, active_dimension, nearby_mobs) && !mob_read_warning) {
-            Game::DisplayClientMessage("[Syntropy] mob positions are unavailable this session");
+            Game::DisplayClientMessage("mob positions are unavailable this session");
             mob_read_warning = true;
         }
         ticks_to_mob_scan = mob_scan_interval;
     } else {
         --ticks_to_mob_scan;
     }
-    // Don't abandon a jump in the air just because a mob walked under it.
-    // The retreat planner can take over once we have footing again.
-    if (leaving_ledge || gap_phase == jump_phase::airborne ||
+    // finish the jump before choosing a retreat, theres no safe turn in midair
+    if (underwater || leaving_ledge || gap_phase == jump_phase::airborne ||
         (!player->onGround() && !swim_contact)) return false;
     const auto p = player->getPos();
     const Vec3<float> feet{p.x, player->aabbShape ? player->aabbShape->aabb.lower.y : p.y, p.z};
     const float here = mob_avoidance::risk(region, nearby_mobs, feet);
-    const bool in_immediate_danger = here >= 1.f;
-    const bool still_evading = evading_mob && here > .65f;
+    const bool in_immediate_danger = here >= .85f;
+    const bool still_evading = evading_mob && here > .55f;
     if (in_immediate_danger || still_evading) {
         if (evading_mob && !force_recalc && path_index<current_path.steps.size()) {
             const auto dest = mob_avoidance::centre(current_path.steps[path_index].feet);
-            if (!mob_avoidance::unsafe_step(here, mob_avoidance::risk(region, nearby_mobs, dest))) return false;
+            const float next = mob_avoidance::risk(region, nearby_mobs, dest);
+            if (next <= here+.015f && !mob_avoidance::unsafe_step(here, next)) return false;
         }
-        auto away = pathfinder::retreat_from_mobs(region, pathfinder::player_node(player, region, swimming_enabled()), current_goal, go_to_options(false));
+        if (mob_escape_retry_ticks && !current_path.found) {
+            --mob_escape_retry_ticks;
+            stop_horizontal(player);
+            state = route_state::waiting;
+            return true;
+        }
+        auto away = Syntropy_path::retreat_from_mobs(region, Syntropy_path::player_node(player, region, swimming_enabled()),
+            current_goal, go_to_options(false));
         if (away.found) {
-            if (!evading_mob) Game::DisplayClientMessage("[Syntropy] mob too close, looking for room");
+            if (!evading_mob) Game::DisplayClientMessage("mob too close, looking for room");
             reset_action(player);
             route_search.reset();
+            walking_search.reset();
+            mining_candidate.reset();
             continuation_search.reset();
             checked_frontier.reset();
             return_index.reset();
             goto_pass = travel_pass::travel;
             evading_mob = true;
+            mob_escape_retry_ticks = 0;
+            mob_escape_blocked_warning = false;
+            route_decision = "retreating from nearby mobs";
             current_path = std::move(away);
             path_index = 1;
             force_recalc = false;
@@ -83,14 +94,31 @@ bool navigator::handle_mobs(LocalPlayer* player, BlockSource* region) {
             publish_render_path();
             return false;
         }
-        if (here >= 1.f) {
-            Game::DisplayClientMessage("[Syntropy] mob nearby, can't find a safe way back");
-            finish_go_to(player, false);
+        if (in_immediate_danger) {
+            // no safe step rn isnt a failed destination, keep checking for an opening
+            if (!mob_escape_blocked_warning) {
+                Game::DisplayClientMessage("mob escape blocked, retrying when theres room");
+                mob_escape_blocked_warning = true;
+            }
+            stop_horizontal(player);
+            reset_action(player);
+            if (current_path.found) {
+                current_path.clear();
+                publish_render_path();
+            }
+            evading_mob = true;
+            mob_escape_retry_ticks = 2;
+            route_decision = "mob escape blocked, waiting for an opening";
+            force_recalc = false;
+            retry_delay = 0;
+            state = route_state::waiting;
             return true;
         }
     }
     bool replan = evading_mob;
     evading_mob = false;
+    mob_escape_retry_ticks = 0;
+    mob_escape_blocked_warning = false;
     if (scan && !nearby_mobs.empty() && path_index<current_path.steps.size()) {
         float before = here;
         const auto end = std::min(current_path.steps.size(), path_index+16);
@@ -104,12 +132,14 @@ bool navigator::handle_mobs(LocalPlayer* player, BlockSource* region) {
         }
     }
     const bool cleared = scan && !previous.empty() && nearby_mobs.empty() && current_path.blocked_by_mob;
-    if (replan || cleared || (scan && route_search && previous.empty() != nearby_mobs.empty())) {
+    if (replan || cleared || (scan && (route_search || walking_search) && previous.empty() != nearby_mobs.empty())) {
         reset_action(player);
         current_path.clear();
         force_recalc = true;
         retry_delay = 0;
         route_search.reset();
+        walking_search.reset();
+        mining_candidate.reset();
         continuation_search.reset();
         checked_frontier.reset();
         inspect_at = 0;
@@ -118,20 +148,20 @@ bool navigator::handle_mobs(LocalPlayer* player, BlockSource* region) {
     return false;
 }
 
-bool navigator::watch_crossing(LocalPlayer* player, BlockSource* region) {
+bool Syntropy_navigation::watch_crossing(LocalPlayer* player, BlockSource* region) {
     if (!goto_running || !current_path.found || path_index == 0 || path_index >= current_path.steps.size() ||
         state != route_state::moving || mine_active || place_active) { swim_progress.reset(); return false; }
     const auto from = current_path.steps[path_index-1].feet;
     const auto& step = current_path.steps[path_index];
     const auto to = step.feet;
     const int length = std::max(std::abs(from.x-to.x), std::abs(from.z-to.z));
-    if (length != 1 || step.type == pathfinder::step_kind::gap_jump || step.type == pathfinder::step_kind::water_drop ||
-        (step.type != pathfinder::step_kind::swim && !swim_contact)) {
+    if (length != 1 || step.type == Syntropy_path::step_kind::swim_up || step.type == Syntropy_path::step_kind::gap_jump || step.type == Syntropy_path::step_kind::water_drop ||
+        (step.type != Syntropy_path::step_kind::swim && !swim_contact)) {
         swim_progress.reset();
         return false;
     }
     const auto p = player->getPos();
-    const float feet = player->aabbShape ? player->aabbShape->aabb.lower.y : float(pathfinder::player_feet_y(player));
+    const float feet = player->aabbShape ? player->aabbShape->aabb.lower.y : float(Syntropy_path::player_feet_y(player));
     if (surfacing && feet<swim_target_y-1.f) return false;
     const float dx = float(to.x - from.x);
     const float dz = float(to.z - from.z);
@@ -140,9 +170,9 @@ bool navigator::watch_crossing(LocalPlayer* player, BlockSource* region) {
     const float z = p.z - from.z - .5f;
     const float along = (x * dx + z * dz) / span;
     const float across = std::abs(x * dz - z * dx) / span;
-    if (swim_contact && step.type == pathfinder::step_kind::swim &&
-        (across > 1.05f || along>span+.75f) && pathfinder::surface_water(region, *swim_contact)) {
-        // drifting into another lane doesn't rule out a crossing from the original entry
+    if (swim_contact && step.type == Syntropy_path::step_kind::swim &&
+        (across > 1.05f || along>span+.75f) && Syntropy_path::surface_water(region, *swim_contact)) {
+        // drifting into another lane doesnt rule out a crossing from the original entry
         current_path.clear();
         swim_progress.reset();
         force_recalc = true;
@@ -153,13 +183,12 @@ bool navigator::watch_crossing(LocalPlayer* player, BlockSource* region) {
         return true;
     }
     float remaining = std::max(0.f, span-along);
-    if (step.type != pathfinder::step_kind::swim)
-        remaining += std::clamp(pathfinder::standing_y(region, to)-feet, 0.f, 1.5f);
+    if (step.type != Syntropy_path::step_kind::swim)
+        remaining += std::clamp(Syntropy_path::standing_y(region, to)-feet, 0.f, 1.5f);
     if (!swim_progress || swim_progress->from != from || swim_progress->to != to)
         swim_progress = crossing_progress{from, to, remaining};
     auto& progress = *swim_progress;
-    // Bedrock lets us bob up and down almost indefinitely. Only count
-    // progress toward the other bank, not an animation or a tiny wobble.
+    // bobbing in place isnt progress, measure the distance left to the bank
     if (progress.best_remaining - remaining >= .055f) {
         progress.best_remaining = remaining;
         progress.quiet = 0;
@@ -172,20 +201,26 @@ bool navigator::watch_crossing(LocalPlayer* player, BlockSource* region) {
     return true;
 }
 
-void navigator::leave_crossing(LocalPlayer* player, const BlockPos& from, const BlockPos& to) {
+void Syntropy_navigation::leave_crossing(LocalPlayer* player, const BlockPos& from, const BlockPos& to) {
     const int dx = to.x-from.x, dz = to.z-from.z;
-    const bool entry = active_region && !pathfinder::is_water(active_region->getBlock(from));
+    const bool entry = active_region && !Syntropy_path::is_water(active_region->getBlock(from));
     const auto same = [&](const auto& c) {return c.to == to && c.dx == dx && c.dz == dz;};
     const bool repeated_entry = entry && std::any_of(failed_crossings.begin(), failed_crossings.end(), same);
     std::erase_if(failed_crossings, same);
-    // Keep the evidence bounded. These are hints for the next search, not a log.
+    // keep just the recent blocked crossings for the next search
     if (failed_crossings.size() == 48) failed_crossings.erase(failed_crossings.begin());
-    failed_crossings.push_back({to, dx, dz, repeated_entry});
-    Game::DisplayClientMessage("[Syntropy] water crossing blocked, looking for another way");
+    failed_crossings.push_back({to, dx, dz, repeated_entry, navigation_ticks+160});
+    route_decision = "water crossing stalled, avoiding this direction";
+    if (!last_water_warning || navigation_ticks-last_water_warning >= 100) {
+        Game::DisplayClientMessage("water crossing blocked, looking for another way");
+        last_water_warning = navigation_ticks;
+    }
     stop_horizontal(player);
     reset_action(player);
     current_path.clear();
     route_search.reset();
+    walking_search.reset();
+    mining_candidate.reset();
     continuation_search.reset();
     checked_frontier.reset();
     swim_progress.reset();
@@ -195,10 +230,11 @@ void navigator::leave_crossing(LocalPlayer* player, const BlockPos& from, const 
     retry_delay = 0;
     force_recalc = false;
     state = route_state::planning;
+    retry_step(player);
     publish_render_path();
 }
 
-void navigator::set_swim_input(LocalPlayer* player, bool ascend) {
+void Syntropy_navigation::set_swim_input(LocalPlayer* player, bool ascend) {
     if (!ascend && !swim_input_owned) return;
     if (auto* input = player ? player->getMoveInputComponent() : nullptr) {
         const bool raw = input->mRawInputState.mAscend;
@@ -209,16 +245,16 @@ void navigator::set_swim_input(LocalPlayer* player, bool ascend) {
     swim_input_owned = ascend;
 }
 
-void navigator::wait_for_plan(LocalPlayer* player, BlockSource* region) {
+void Syntropy_navigation::wait_for_plan(LocalPlayer* player, BlockSource* region) {
     if (goto_running && swim_contact && player->stateVector) {
         const auto p = player->getPos();
         const auto wet = *swim_contact;
         const auto v = water_travel;
-        bool safe = std::hypot(v.x, v.y) <= .4f && pathfinder::surface_water(region, wet);
+        bool safe = std::hypot(v.x, v.y) <= .4f && Syntropy_path::surface_water(region, wet);
         for (float x : {-.30f, .30f}) for (float z : {-.30f, .30f}) {
             if (!safe) break;
             const BlockPos next{int(std::floor(p.x+x+2.f*v.x)), wet.y, int(std::floor(p.z+z+2.f*v.y))};
-            safe = pathfinder::surface_water(region, next) && std::none_of(failed_crossings.begin(), failed_crossings.end(),
+            safe = Syntropy_path::surface_water(region, next) && std::none_of(failed_crossings.begin(), failed_crossings.end(),
                 [&](const auto& crossing) {
                     return crossing.blocks(wet, next);
                 });
@@ -230,7 +266,7 @@ void navigator::wait_for_plan(LocalPlayer* player, BlockSource* region) {
             set_path_sprinting(player, false);
             return;
         }
-        if (pathfinder::surface_water(region, wet)) {
+        if (Syntropy_path::surface_water(region, wet)) {
             steer_swim(player, wet.x+.5f-p.x, wet.z+.5f-p.z, .12f*std::clamp(external_request.speed, .25f, 1.25f), true);
             return;
         }
@@ -238,13 +274,12 @@ void navigator::wait_for_plan(LocalPlayer* player, BlockSource* region) {
     stop_horizontal(player);
 }
 
-void navigator::steer_swim(LocalPlayer* player, float dx, float dz, float limit, bool brake, float pitch) {
+void Syntropy_navigation::steer_swim(LocalPlayer* player, float dx, float dz, float limit, bool brake, float pitch) {
     const float distance = std::hypot(dx, dz);
     const float ux = distance > .001f ? dx/distance : 0.f, uz = distance > .001f ? dz/distance : 0.f;
     float vx = -water_drift.x, vz = -water_drift.y;
     if (distance > .001f) {
-        // Cancel the sideways current before spending the remaining input
-        // pushing toward the target. Straight-line steering drifts off course.
+        // cancel the sideways current before spending the rest of the input on forward motion
         const float side_limit = brake ? limit : limit*.94f;
         const float cross = std::clamp(water_drift.x*uz-water_drift.y*ux, -side_limit, side_limit);
         const float available = std::sqrt(std::max(0.f, limit*limit-cross*cross));
@@ -260,15 +295,16 @@ void navigator::steer_swim(LocalPlayer* player, float dx, float dz, float limit,
     player->lerpMotion({vx*scale, player->stateVector->velocity.y, vz*scale});
 }
 
-void navigator::maintain_swim(LocalPlayer* player, BlockSource* region) {
+void Syntropy_navigation::maintain_swim(LocalPlayer* player, BlockSource* region) {
     float target = swim_target_y;
     const auto p = player->getPos();
-    const float feet = player->aabbShape ? player->aabbShape->aabb.lower.y : float(pathfinder::player_feet_y(player));
+    const float feet = player->aabbShape ? player->aabbShape->aabb.lower.y : float(Syntropy_path::player_feet_y(player));
     if (!surfacing && path_index<current_path.steps.size()) {
         const auto& next = current_path.steps[path_index];
         // keep rising until both feet clear the bank
-        if (next.type != pathfinder::step_kind::swim && std::hypot(p.x-next.feet.x-.5f, p.z-next.feet.z-.5f) < 1.35f)
-            target = std::max(target, std::min(target+1.f, pathfinder::standing_y(region, next.feet)+.09f));
+        if (next.type != Syntropy_path::step_kind::swim && next.type != Syntropy_path::step_kind::swim_up &&
+            std::hypot(p.x-next.feet.x-.5f, p.z-next.feet.z-.5f) < 1.35f)
+            target = std::max(target, std::min(target+1.f, Syntropy_path::standing_y(region, next.feet)+.09f));
     }
     const auto velocity = player->stateVector->velocity;
     const float error = target-feet;
@@ -283,16 +319,16 @@ void navigator::maintain_swim(LocalPlayer* player, BlockSource* region) {
     }
 }
 
-bool navigator::surface_before_planning(LocalPlayer* player, BlockSource* region) {
+bool Syntropy_navigation::surface_before_planning(LocalPlayer* player, BlockSource* region) {
     const auto wet = *swim_contact;
     const auto p = player->getPos();
-    const float feet = player->aabbShape ? player->aabbShape->aabb.lower.y : float(pathfinder::player_feet_y(player));
+    const float feet = player->aabbShape ? player->aabbShape->aabb.lower.y : float(Syntropy_path::player_feet_y(player));
     const auto column = [&](BlockPos cell)->std::optional<float> {
         // check the next section of deep water again next tick
         for (int i = 0; i < 24; ++i) {
             const auto next = cell.add(0, 1, 0);
-            if (!pathfinder::is_water(region->getBlock(next))) {
-                if (pathfinder::surface_water(region, cell)) return cell.y+pathfinder::swim_feet_offset;
+            if (!Syntropy_path::is_water(region->getBlock(next))) {
+                if (Syntropy_path::surface_water(region, cell)) return cell.y+Syntropy_path::swim_feet_offset;
                 return {};
             }
             cell = next;
@@ -302,6 +338,12 @@ bool navigator::surface_before_planning(LocalPlayer* player, BlockSource* region
     const auto surface = column(wet);
     swim_target_y = surface.value_or(feet-.1f);
     if (surface && feet >= *surface-.48f) return false;
+    const bool climbing = path_index > 0 && path_index<current_path.steps.size() &&
+        current_path.steps[path_index].type == Syntropy_path::step_kind::swim_up;
+    if (climbing && (!surface || submerged_ticks > 150 || swim_stall_ticks >= 28)) {
+        const auto from = current_path.steps[path_index-1].feet, top = current_path.steps[path_index].feet;
+        leave_crossing(player, from, top);
+    }
 
     const auto clear_swim = [&](float from_x, float from_z, float target_x, float target_z) {
         const float dx = target_x-from_x, dz = target_z-from_z;
@@ -311,7 +353,7 @@ bool navigator::surface_before_planning(LocalPlayer* player, BlockSource* region
             for (int bx = int(std::floor(x-.299f)); bx <= int(std::floor(x+.299f)); ++bx)
                 for (int bz = int(std::floor(z-.299f)); bz <= int(std::floor(z+.299f)); ++bz)
                     for (int y = int(std::floor(feet+.002f)); y<feet+1.798f; ++y)
-                        if (!pathfinder::clear_span(region, {bx, y, bz}, feet, feet+1.8f, true)) return false;
+                        if (!Syntropy_path::clear_span(region, {bx, y, bz}, feet, feet+1.8f, true)) return false;
         }
         return true;
     };
@@ -321,6 +363,12 @@ bool navigator::surface_before_planning(LocalPlayer* player, BlockSource* region
     if (!surface) {
         // air under a roof can be just around the corner
         static constexpr int directions[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        if (!swim_exit && swim_stall_ticks > 4 && navigation_ticks%4 && !mine_active) {
+            stop_horizontal(player);
+            swim_target_y = feet;
+            ++swim_stall_ticks;
+            return true;
+        }
         if (swim_exit && std::hypot(swim_exit->x+.5f-p.x, swim_exit->z+.5f-p.z) > .09f &&
             can_move_to(swim_exit->x+.5f, swim_exit->z+.5f)) steer = swim_exit;
         constexpr int radius = 10, width = 2*radius+1;
@@ -336,7 +384,7 @@ bool navigator::surface_before_planning(LocalPlayer* player, BlockSource* region
                 const int dx = side.x-wet.x, dz = side.z-wet.z;
                 if (std::abs(dx)>radius || std::abs(dz)>radius) continue;
                 const auto index = (dz+radius)*width+(dx+radius);
-                if (seen[index] || !pathfinder::is_water(region->getBlock(side)) ||
+                if (seen[index] || !Syntropy_path::is_water(region->getBlock(side)) ||
                     !clear_swim(x, z, side.x+.5f, side.z+.5f)) continue;
                 seen[index] = true;
                 const auto next = i == 0 ? side : first;
@@ -348,16 +396,19 @@ bool navigator::surface_before_planning(LocalPlayer* player, BlockSource* region
             }
         }
         if (steer) swim_target_y = feet+.025f; // hold depth under the roof
-        else if (breaking_enabled() && swim_stall_ticks < 60) {
+        else if (breaking_enabled() && swim_stall_ticks < 60 && submerged_ticks < 100) {
             auto roof = wet.add(0, 1, 0);
-            while (roof.y<wet.y+4 && pathfinder::is_water(region->getBlock(roof))) ++roof.y;
+            while (roof.y<wet.y+4 && Syntropy_path::is_water(region->getBlock(roof))) ++roof.y;
             auto* block = region->getBlock(roof);
-            if (pathfinder::isSolid(block) && pathfinder::is_air_like(region->getBlock(roof.add(0, 1, 0))) &&
-                pathfinder::is_air_like(region->getBlock(roof.add(0, 2, 0))) &&
-                pathfinder::can_safely_break(region, roof, false, wet) &&
-                pathfinder::mining_face(region, player->getEyePos(), roof, 4.25f)) {
-                const auto tool = inventory_util::best_mining_tool(block, 36);
-                if (tool.slot >= 0 && (tool.suited || tool.speed > 1.f)) {
+            if (Syntropy_path::isSolid(block) && Syntropy_path::is_air_like(region->getBlock(roof.add(0, 1, 0))) &&
+                Syntropy_path::is_air_like(region->getBlock(roof.add(0, 2, 0))) &&
+                Syntropy_path::can_safely_break(region, roof, false, wet) &&
+                Syntropy_path::mining_face(region, player->getEyePos(), roof, 4.25f)) {
+                const auto tool = pending_tool_slot < 0 ? inventory_util::preferred_mining_tool(block)
+                    : inventory_util::best_mining_tool(block, 9);
+                // budget for both submersion and floating before trying a roof cut
+                const float ticks = tool.ticks*(player->onGround() ? 5.f : 25.f)+(tool.slot >= 9 ? 10.f : 6.f);
+                if (tool.slot >= 0 && (tool.suited || tool.speed > 1.f) && ticks+submerged_ticks < 120.f) {
                     ++swim_stall_ticks;
                     surfacing = true;
                     swim_exit.reset();
@@ -385,6 +436,9 @@ bool navigator::surface_before_planning(LocalPlayer* player, BlockSource* region
     }
     float dx = 0.f, dz = 0.f, dist = 0.f;
     if (steer) {
+        // clear the lower doorway before lifting into its ceiling
+        if (climbing && surface && (std::abs(p.x-wet.x-.5f) > .19f || std::abs(p.z-wet.z-.5f) > .19f))
+            swim_target_y = feet+.025f;
         dx = steer->x+.5f-p.x;
         dz = steer->z+.5f-p.z;
         dist = std::hypot(dx, dz);
@@ -397,9 +451,15 @@ bool navigator::surface_before_planning(LocalPlayer* player, BlockSource* region
         if (!surfacing || feet>best_swim_height+.12f) best_swim_height = feet;
         if (lateral_progress) best_exit_distance = dist;
     } else if (++swim_stall_ticks >= 100) {
-        Game::DisplayClientMessage("[Syntropy] can't find a way out of the water with room to breathe");
-        finish_go_to(player, false);
-        return true;
+        route_decision = "no clear surface, checking nearby air";
+        if (!last_water_warning || navigation_ticks-last_water_warning >= 100) {
+            Game::DisplayClientMessage("cant reach air here, checking nearby water");
+            last_water_warning = navigation_ticks;
+        }
+        if (swim_stall_ticks >= 220) {
+            finish_go_to(player, false);
+            return true;
+        }
     }
     swim_exit = steer;
     surfacing = true;
@@ -409,11 +469,49 @@ bool navigator::surface_before_planning(LocalPlayer* player, BlockSource* region
     return true;
 }
 
-void navigator::follow_gap(LocalPlayer* player, const BlockPos& from, const BlockPos& to) {
+void Syntropy_navigation::follow_water_climb(LocalPlayer* player, BlockSource* region) {
+    const auto from = current_path.steps[path_index-1].feet;
+    const auto& step = current_path.steps[path_index];
+    const auto top = step.feet;
+    const auto p = player->getPos();
+    const float feet = player->aabbShape ? player->aabbShape->aabb.lower.y : float(Syntropy_path::player_feet_y(player));
+    const float dx = top.x+.5f-p.x, dz = top.z+.5f-p.z;
+    const float distance = std::hypot(dx, dz);
+    const float height = top.y+Syntropy_path::swim_feet_offset;
+    if (swim_contact && distance < .20f && std::abs(feet-height) <= .48f) {
+        ++path_index;
+        advance_render_position(path_index);
+        stuck_ticks = centering_ticks = 0;
+        last_waypoint_distance = 9999.f;
+        swim_target_y = height;
+        force_recalc = path_index >= current_path.steps.size();
+        stop_horizontal(player);
+        return;
+    }
+    // surface_before_planning owns the vertical part once the body enters the column
+    const bool at_surface = swim_contact && std::abs(feet-height) <= .48f;
+    if (distance > 1.6f || (!at_surface && std::abs(feet-from.y) > 1.f) || !segment_body_clear(player, region, step)) {
+        leave_crossing(player, from, top);
+        return;
+    }
+    const float remaining = distance+std::max(0.f, height-feet);
+    if (remaining < last_waypoint_distance-.025f) {
+        last_waypoint_distance = remaining;
+        stuck_ticks = 0;
+    } else if (++stuck_ticks > 24) {
+        leave_crossing(player, from, top);
+        return;
+    }
+    set_jump_input(player, false);
+    steer_swim(player, dx, dz, .12f*std::clamp(external_request.speed, .25f, 1.25f), true);
+    state = route_state::moving;
+}
+
+void Syntropy_navigation::follow_gap(LocalPlayer* player, const BlockPos& from, const BlockPos& to) {
     const float length = float(std::abs(to.x-from.x)+std::abs(to.z-from.z));
     const float ux = (to.x-from.x)/length, uz = (to.z-from.z)/length;
     const auto pos = player->getPos();
-    const float foot = player->aabbShape ? player->aabbShape->aabb.lower.y : float(pathfinder::player_feet_y(player));
+    const float foot = player->aabbShape ? player->aabbShape->aabb.lower.y : float(Syntropy_path::player_feet_y(player));
     const float along = (pos.x-(from.x+.5f))*ux+(pos.z-(from.z+.5f))*uz;
     const float side = std::abs((pos.x-(from.x+.5f))*uz-(pos.z-(from.z+.5f))*ux);
     auto drive = [&](float x, float z, float speed) {
@@ -483,7 +581,7 @@ void navigator::follow_gap(LocalPlayer* player, const BlockPos& from, const Bloc
     drive(to.x+.5f, to.z+.5f, speed);
 }
 
-void navigator::follow_water_drop(LocalPlayer* player, const BlockPos& from, const BlockPos& pool) {
+void Syntropy_navigation::follow_water_drop(LocalPlayer* player, const BlockPos& from, const BlockPos& pool) {
     const auto p = player->getPos();
     const float ux = (pool.x-from.x)*.5f, uz = (pool.z-from.z)*.5f;
     const float offset_x = p.x-from.x-.5f, offset_z = p.z-from.z-.5f;
@@ -511,10 +609,10 @@ void navigator::follow_water_drop(LocalPlayer* player, const BlockPos& from, con
     state = route_state::moving;
 }
 
-bool navigator::follow_flat_turn(LocalPlayer* player, BlockSource* region) {
+bool Syntropy_navigation::follow_flat_turn(LocalPlayer* player, BlockSource* region) {
     const auto& steps = current_path.steps;
     const auto plain = [](const auto& s) {
-        return (s.type == pathfinder::step_kind::walk || s.type == pathfinder::step_kind::diagonal) &&
+        return (s.type == Syntropy_path::step_kind::walk || s.type == Syntropy_path::step_kind::diagonal) &&
             s.to_break.empty() && !s.has_place;
     };
     if (path_index+1 >= steps.size() || !is_direction_change(path_index+1) ||
@@ -543,8 +641,10 @@ bool navigator::follow_flat_turn(LocalPlayer* player, BlockSource* region) {
         last_waypoint_distance = 9999.f;
     } else {
         if (last_waypoint_distance+along < .002f) ++stuck_ticks;
-        else stuck_ticks = 0;
-        last_waypoint_distance = -along;
+        else {
+            stuck_ticks = 0;
+            last_waypoint_distance = -along;
+        }
         if (stuck_ticks > 35) {
             recover(player, b);
             return true;
@@ -560,8 +660,8 @@ bool navigator::follow_flat_turn(LocalPlayer* player, BlockSource* region) {
     return true;
 }
 
-bool navigator::follow_flat_run(LocalPlayer* player, BlockSource* region) {
-    using Type = pathfinder::step_kind;
+bool Syntropy_navigation::follow_flat_run(LocalPlayer* player, BlockSource* region) {
+    using Type = Syntropy_path::step_kind;
     if (!player->onGround() || travelling_in_water(player) || mine_active || place_active ||
         action_aim || pivot_pause_left || path_index+1 >= current_path.steps.size()) return false;
     if (follow_flat_turn(player, region)) return true;
@@ -572,9 +672,9 @@ bool navigator::follow_flat_run(LocalPlayer* player, BlockSource* region) {
     const auto plain = [](const auto& step) { return step.type == Type::walk || step.type == Type::diagonal; };
     if (!plain(steps[path_index]) || from.y != first.y) return false;
     const auto p = player->getPos();
-    const float height = player->aabbShape ? player->aabbShape->aabb.lower.y : float(pathfinder::player_feet_y(player));
+    const float height = player->aabbShape ? player->aabbShape->aabb.lower.y : float(Syntropy_path::player_feet_y(player));
     const float length = std::hypot(float(dx), float(dz));
-    if (length < .99f || std::abs(height-pathfinder::standing_y(region, first)) > .10f) return false;
+    if (length < .99f || std::abs(height-Syntropy_path::standing_y(region, first)) > .10f) return false;
     const float ux = dx/length, uz = dz/length;
     const float x = p.x-from.x-.5f, z = p.z-from.z-.5f;
     const bool leaving_turn = path_index > 1 && is_direction_change(path_index);
@@ -584,7 +684,7 @@ bool navigator::follow_flat_run(LocalPlayer* player, BlockSource* region) {
     while (end+1<steps.size() && end-path_index < 3) {
         const auto& next = steps[end+1];
         const auto expected = steps[end].feet.add(dx, 0, dz);
-        if (!plain(next) || next.feet != expected || std::abs(height-pathfinder::standing_y(region, expected)) > .10f ||
+        if (!plain(next) || next.feet != expected || std::abs(height-Syntropy_path::standing_y(region, expected)) > .10f ||
             !step_still_valid(region, end+1)) break;
         ++end;
     }
@@ -606,8 +706,10 @@ bool navigator::follow_flat_run(LocalPlayer* player, BlockSource* region) {
     const auto next = steps[path_index].feet;
     const float to_next = (next.x+.5f-p.x)*ux+(next.z+.5f-p.z)*uz;
     if (last_waypoint_distance-to_next < .003f) ++stuck_ticks;
-    else stuck_ticks = 0;
-    last_waypoint_distance = to_next;
+    else {
+        stuck_ticks = 0;
+        last_waypoint_distance = to_next;
+    }
     if (stuck_ticks > 35) {
         recover(player, next);
         return true;
@@ -623,7 +725,7 @@ bool navigator::follow_flat_run(LocalPlayer* player, BlockSource* region) {
     return true;
 }
 
-void navigator::stop_horizontal(LocalPlayer* player) {
+void Syntropy_navigation::stop_horizontal(LocalPlayer* player) {
     set_swim_input(player, false);
     set_jump_input(player, false);
     gap_phase = jump_phase::align;
@@ -636,14 +738,14 @@ void navigator::stop_horizontal(LocalPlayer* player) {
     player->lerpMotion(Vec3<float>(0.f, y, 0.f));
 }
 
-void navigator::clear_movement_intent() {
+void Syntropy_navigation::clear_movement_intent() {
     movement_intent_active = false;
     intent_world_x = 0.f;
     intent_world_z = 0.f;
     intent_magnitude = 0.f;
 }
 
-void navigator::set_movement_intent(float world_x, float world_z, float magnitude, float pitch) {
+void Syntropy_navigation::set_movement_intent(float world_x, float world_z, float magnitude, float pitch) {
     const float len = std::hypot(world_x, world_z);
     if (len <= .0001f) {
         clear_movement_intent();
@@ -657,17 +759,21 @@ void navigator::set_movement_intent(float world_x, float world_z, float magnitud
     movement_intent_active = true;
 }
 
-bool navigator::segment_body_clear(LocalPlayer* player, BlockSource* region, const pathfinder::path_step& step, bool dry_turn) const {
+bool Syntropy_navigation::segment_body_clear(LocalPlayer* player, BlockSource* region, const Syntropy_path::path_step& step, bool dry_turn) const {
     if (!player || !region) return false;
-    const auto source = pathfinder::player_node(player, region, swimming_enabled());
+    const auto source = Syntropy_path::player_node(player, region, swimming_enabled());
     const int feet_y = source.y;
     const float start_y = player->aabbShape ? player->aabbShape->aabb.lower.y : float(feet_y);
-    const float end_y = pathfinder::standing_y(region, step.feet);
+    const bool climbing = step.type == Syntropy_path::step_kind::swim_up;
+    const float end_y = climbing ? start_y : Syntropy_path::standing_y(region, step.feet);
     if (dry_turn && std::abs(end_y-start_y) > .10f) return false;
-    const bool water_entry = step.type == pathfinder::step_kind::swim && pathfinder::is_water(region->getBlock(step.feet.add(0, -1, 0)));
-    if (end_y-start_y > 1.26f || start_y-end_y>(water_entry ? pathfinder::max_water_entry_drop+.04f : 1.26f)) return false;
+    const bool water_entry = step.type == Syntropy_path::step_kind::swim && Syntropy_path::is_water(region->getBlock(step.feet.add(0, -1, 0)));
+    if (end_y-start_y > 1.26f || start_y-end_y>(water_entry ? Syntropy_path::max_water_entry_drop+.04f : 1.26f)) return false;
     const float sweep_bottom = std::max(start_y, end_y);
-    const float sweep_top = sweep_bottom + 1.8f;
+    const auto* shape = player->aabbShape;
+    const float height = shape ? shape->aabb.upper.y-shape->aabb.lower.y : 1.8f;
+    if (!std::isfinite(height) || height > 3.f) return false;
+    const float sweep_top = sweep_bottom + std::max(1.8f, height);
     const auto p = player->getPos();
     // touching a face is fine, only the open interior counts as overlap
     constexpr double radius = 0.2999;
@@ -705,10 +811,10 @@ bool navigator::segment_body_clear(LocalPlayer* player, BlockSource* region, con
             for (int bz = int(std::floor(std::min(double(p.z), end_z)-pad)); bz <= std::floor(std::max(double(p.z), end_z)+pad); ++bz) {
                 if (!crosses(bx, bz)) continue;
                 const BlockPos floor{bx, feet_y-1, bz};
-                const auto shape = pathfinder::shape_at(region, floor, region->getBlock(floor), external_request.walk_on_shulkers);
+                const auto shape = Syntropy_path::shape_at(region, floor, region->getBlock(floor), external_request.walk_on_shulkers);
                 if (!shape.supports || std::abs(floor.y+shape.top-start_y) > .10f) return false;
                 for (int y = int(std::floor(sweep_bottom+.001f)); y<sweep_top-.001f; ++y)
-                    if (!pathfinder::clear_span(region, {bx, y, bz}, sweep_bottom, sweep_top)) return false;
+                    if (!Syntropy_path::clear_span(region, {bx, y, bz}, sweep_bottom, sweep_top)) return false;
             }
         if (!nearby_mobs.empty()) {
             const float start = mob_avoidance::risk(region, nearby_mobs, {p.x, start_y, p.z});
@@ -721,8 +827,8 @@ bool navigator::segment_body_clear(LocalPlayer* player, BlockSource* region, con
         }
         return true;
     }
-    const bool surface_run = goto_running && swim_contact && step.type == pathfinder::step_kind::swim &&
-        source.y == step.feet.y && pathfinder::surface_water(region, source);
+    const bool surface_run = goto_running && swim_contact && step.type == Syntropy_path::step_kind::swim &&
+        source.y == step.feet.y && Syntropy_path::surface_water(region, source);
     auto previous_cell = source;
     const int samples = std::max(8, int(std::ceil(length*5.)));
     for (int i = 0; i <= samples; ++i) {
@@ -731,30 +837,31 @@ bool navigator::segment_body_clear(LocalPlayer* player, BlockSource* region, con
         const double z = p.z + (end_z - p.z) * t;
         if (surface_run) {
             const BlockPos cell{int(std::floor(x)), source.y, int(std::floor(z))};
-            if (cell != previous_cell && !pathfinder::surface_water(region, cell)) return false;
+            if (cell != previous_cell && !Syntropy_path::surface_water(region, cell)) return false;
             previous_cell = cell;
         }
         for (int bx = static_cast<int>(std::floor(x-radius)); bx <= static_cast<int>(std::floor(x+radius)); ++bx)
             for (int bz = static_cast<int>(std::floor(z-radius)); bz <= static_cast<int>(std::floor(z+radius)); ++bz)
                 for (int y = int(std::floor(sweep_bottom+.001f)); y < sweep_top-.001f; ++y) {
                     auto* block = region->getBlock(BlockPos(bx, y, bz));
-                    if (pathfinder::clear_span(region, {bx, y, bz}, sweep_bottom, sweep_top, swimming_enabled() && y == int(std::floor(sweep_bottom)))) continue;
-                    if (leaving_start && y <= feet_y+1 && leaving_shulker(bx, bz) && pathfinder::is_shulker(block)) continue;
+                    if (Syntropy_path::clear_span(region, {bx, y, bz}, sweep_bottom, sweep_top, swimming_enabled() && (y == int(std::floor(sweep_bottom)) || (climbing && bx == step.feet.x && bz == step.feet.z)))) continue;
+                    if (leaving_start && y <= feet_y+1 && leaving_shulker(bx, bz) && Syntropy_path::is_shulker(block)) continue;
                     return false;
                 }
 
-        if (player->onGround() && feet_y == step.feet.y && std::abs(start_y-end_y) < .14f &&
-            step.type != pathfinder::step_kind::swim && !(travelling_in_water(player)) &&
-            !pathfinder::has_footing(region, x, z, feet_y-1, sweep_bottom, external_request.walk_on_shulkers)) return false;
+        // follow the actual support range, not just the higher endpoint or the integer node
+        if (player->onGround() && std::abs(start_y-end_y) <= .601f &&
+            !climbing && step.type != Syntropy_path::step_kind::swim && !travelling_in_water(player) &&
+            !Syntropy_path::has_footing(region, x, z, std::min(start_y, end_y), sweep_bottom, external_request.walk_on_shulkers)) return false;
     }
     return true;
 }
 
-bool navigator::step_still_needs_break(BlockSource* region, const BlockPos& pos) const {
-    return !region || !pathfinder::is_body_passable(region->getBlock(pos), goto_running && swimming_enabled());
+bool Syntropy_navigation::step_still_needs_break(BlockSource* region, const BlockPos& pos) const {
+    return !region || !Syntropy_path::body_passable_at(region, pos, goto_running && swimming_enabled());
 }
 
-bool navigator::step_still_valid(BlockSource* region, std::size_t index) const {
+bool Syntropy_navigation::step_still_valid(BlockSource* region, std::size_t index) const {
     if (!region || index == 0 || index >= current_path.steps.size()) return false;
     const auto& step = current_path.steps[index];
     const auto& source = current_path.steps[index-1].feet;
@@ -762,58 +869,61 @@ bool navigator::step_still_valid(BlockSource* region, std::size_t index) const {
     auto floor_pos = feet.add(0, -1, 0);
     Block* floor = region->getBlock(floor_pos);
     const bool shulkers = external_request.walk_on_shulkers;
-    if (goto_running && !failed_crossings.empty() && !(leaving_ledge && step.type == pathfinder::step_kind::water_drop)) {
-        const bool wet_from = pathfinder::is_water(region->getBlock(source));
-        const bool wet_to = pathfinder::is_water(region->getBlock(feet));
+    if (goto_running && !failed_crossings.empty() && !(leaving_ledge && step.type == Syntropy_path::step_kind::water_drop)) {
+        const bool wet_from = Syntropy_path::is_water(region->getBlock(source));
+        const bool wet_to = Syntropy_path::is_water(region->getBlock(feet));
         if ((wet_from || wet_to) && std::any_of(failed_crossings.begin(), failed_crossings.end(), [&](const auto& c) {
             return c.blocks(source, feet, !wet_from && wet_to);
         })) return false;
     }
-    if (step.type == pathfinder::step_kind::water_drop)
-        return goto_water_drop && ((index == path_index && leaving_ledge) || pathfinder::valid_water_drop(region, source, feet));
-    if (step.type == pathfinder::step_kind::gap_jump) {
+    if (step.type == Syntropy_path::step_kind::swim_up)
+        return goto_running && swimming_enabled() && Syntropy_path::valid_water_climb(region, source, feet, nearby_mobs, active_dimension);
+    if (step.type == Syntropy_path::step_kind::water_drop)
+        return goto_water_drop && ((index == path_index && leaving_ledge) || Syntropy_path::valid_water_drop(region, source, feet));
+    if (step.type == Syntropy_path::step_kind::gap_jump) {
         // once airborne, keep momentum even if the launch block changes
         if (index == path_index && gap_phase == jump_phase::airborne) {
-            const auto landing = pathfinder::shape_at(region, floor_pos, floor, shulkers);
+            const auto landing = Syntropy_path::shape_at(region, floor_pos, floor, shulkers);
             return landing.supports && landing.top >= .999f &&
-                pathfinder::clear_span(region, feet, float(feet.y), feet.y+1.8f) &&
-                pathfinder::clear_span(region, feet.add(0, 1, 0), float(feet.y), feet.y+1.8f);
+                Syntropy_path::clear_span(region, feet, float(feet.y), feet.y+1.8f) &&
+                Syntropy_path::clear_span(region, feet.add(0, 1, 0), float(feet.y), feet.y+1.8f);
         }
-        return pathfinder::gap_clear(region, source, feet, shulkers);
+        return Syntropy_path::gap_clear(region, source, feet, shulkers);
     }
-    const bool opening_bank = goto_running && step.type == pathfinder::step_kind::break_traverse &&
-        !step.to_break.empty() && pathfinder::surface_water(region, source) && pathfinder::is_water(region->getBlock(feet));
-    const bool swimming = swimming_enabled() && (pathfinder::surface_water(region, feet) || opening_bank);
-    if (step.type == pathfinder::step_kind::swim && !swimming) return false;
-    if (!swimming && !pathfinder::shape_at(region, floor_pos, floor, shulkers).supports &&
-        !(step.has_place && !pathfinder::is_dangerous(floor) && pathfinder::is_replaceable(region, step.to_place, floor))) return false;
-    const float source_y = pathfinder::standing_y(region, source);
-    const float dest_y = swimming ? feet.y+pathfinder::swim_feet_offset : pathfinder::standing_y(region, feet);
-    const float max_drop = swimming && pathfinder::is_water(floor) ? pathfinder::max_water_entry_drop : 1.01f;
+    const bool opening_bank = goto_running && step.type == Syntropy_path::step_kind::break_traverse &&
+        !step.to_break.empty() && Syntropy_path::surface_water(region, source) && Syntropy_path::is_water(region->getBlock(feet));
+    const bool swimming = swimming_enabled() && (Syntropy_path::surface_water(region, feet) || opening_bank);
+    if (step.type == Syntropy_path::step_kind::swim && (!swimming ||
+        !Syntropy_path::safe_surface(region, feet, source.y-feet.y > 1))) return false;
+    if (!swimming && !Syntropy_path::shape_at(region, floor_pos, floor, shulkers).supports &&
+        !(step.has_place && !Syntropy_path::is_dangerous(floor) && Syntropy_path::is_replaceable(region, step.to_place, floor))) return false;
+    const float source_y = Syntropy_path::standing_y(region, source);
+    const float dest_y = swimming ? feet.y+Syntropy_path::swim_feet_offset : Syntropy_path::standing_y(region, feet);
+    const float max_drop = swimming && Syntropy_path::is_water(floor) ? Syntropy_path::max_water_entry_drop : 1.01f;
     if (dest_y-source_y > 1.01f || source_y-dest_y>max_drop) return false;
     const float crest = std::max(source_y, dest_y) + (dest_y-source_y > .6f ? .20f : 0.f);
     auto clear_column = [&](const BlockPos& cell, float floor_y) {
         for (int y = cell.y; y<crest+1.8f-.001f; ++y) {
             const BlockPos pos(cell.x, y, cell.z);
-            if (pathfinder::clear_span(region, pos, floor_y, crest+1.8f, swimming_enabled() && y == cell.y)) continue;
+            if (Syntropy_path::clear_span(region, pos, floor_y, crest+1.8f, swimming_enabled() && y == cell.y)) continue;
             if (std::find(step.to_break.begin(), step.to_break.end(), pos) == step.to_break.end() ||
-                !pathfinder::can_safely_break(region, pos, external_request.allow_container_break,
-                    goto_running && pathfinder::surface_water(region, source) ? std::optional<BlockPos>{source} : std::nullopt)) return false;
+                !Syntropy_path::can_safely_break(region, pos, external_request.allow_container_break,
+                    goto_running && Syntropy_path::surface_water(region, source) ? std::optional<BlockPos>{source} : std::nullopt)) return false;
         }
         return true;
     };
     if (!clear_column(feet, dest_y) || (crest>source_y+.001f && !clear_column(source, source_y))) return false;
     const int dx = feet.x-source.x, dz = feet.z-source.z;
     if (std::abs(dx) == 1 && std::abs(dz) == 1 && swimming)
-        return pathfinder::safe_swim_diagonal(region, source, feet);
+        return Syntropy_path::safe_swim_diagonal(region, source, feet);
     if (std::abs(dx) == 1 && std::abs(dz) == 1)
         for (const auto& pos : {BlockPos(source.x+dx, source.y, source.z), BlockPos(source.x+dx, source.y+1, source.z),
                               BlockPos(source.x, source.y, source.z+dz), BlockPos(source.x, source.y+1, source.z+dz)})
-            if (!pathfinder::is_body_passable(region->getBlock(pos))) return false;
+            if (!Syntropy_path::body_passable_at(region, pos)) return false;
     return true;
 }
 
-bool navigator::is_direction_change(std::size_t index) const {
+bool Syntropy_navigation::is_direction_change(std::size_t index) const {
     if (index == 0 || index >= current_path.steps.size()) return false;
     const BlockPos& source = current_path.steps[index - 1].feet;
     const BlockPos& dest = current_path.steps[index].feet;
@@ -829,7 +939,7 @@ bool navigator::is_direction_change(std::size_t index) const {
     return pdx != dx || pdz != dz;
 }
 
-bool navigator::can_smooth_waypoint_turn(LocalPlayer* player, BlockSource* region, std::size_t index) const {
+bool Syntropy_navigation::can_smooth_waypoint_turn(LocalPlayer* player, BlockSource* region, std::size_t index) const {
     if (!external_owner || !external_request.smooth_waypoint_execution || !player || !region) return false;
     if (index < 2 || index >= current_path.steps.size() || !is_direction_change(index)) return false;
 
@@ -841,7 +951,7 @@ bool navigator::can_smooth_waypoint_turn(LocalPlayer* player, BlockSource* regio
 
     if (prev.y != source.y || source.y != dest.y) return false;
     if (!prev_step.to_break.empty() || prev_step.has_place || !step.to_break.empty() || step.has_place) return false;
-    using Type = pathfinder::step_kind;
+    using Type = Syntropy_path::step_kind;
     const bool flat_turn = goto_running && player->onGround() && !swim_contact &&
         (prev_step.type == Type::walk || prev_step.type == Type::diagonal) && (step.type == Type::walk || step.type == Type::diagonal);
     if (!step_still_valid(region, index) || !segment_body_clear(player, region, step, flat_turn)) return false;
@@ -857,7 +967,7 @@ bool navigator::can_smooth_waypoint_turn(LocalPlayer* player, BlockSource* regio
     return flat_turn ? dot >= 0.f : dot > .50f;
 }
 
-bool navigator::should_center_before_step(LocalPlayer* player, std::size_t index) const {
+bool Syntropy_navigation::should_center_before_step(LocalPlayer* player, std::size_t index) const {
     if (!center_turns || player == nullptr || index == 0 || index >= current_path.steps.size()) return false;
     if (!is_direction_change(index)) return false;
 
@@ -872,7 +982,7 @@ bool navigator::should_center_before_step(LocalPlayer* player, std::size_t index
     return (ddx * ddx + ddz * ddz) > (tolerance * tolerance);
 }
 
-bool navigator::center_on_planned_cell(LocalPlayer* player, const BlockPos& cell) {
+bool Syntropy_navigation::center_on_planned_cell(LocalPlayer* player, const BlockPos& cell) {
     if (player == nullptr) return false;
     const Vec3<float> p = player->getPos();
     const float tx = static_cast<float>(cell.x) + 0.5f;

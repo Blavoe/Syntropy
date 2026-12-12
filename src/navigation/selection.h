@@ -92,6 +92,7 @@ inline std::string block_name(std::string s) {
 }
 
 inline void translate_old_shortcuts(std::vector<std::string>& tokens) {
+    // keep old commands working while help and messages use english
     if (tokens.empty()) return;
     auto& command = tokens.front();
     if (command == "ruta") command = "route";
@@ -118,6 +119,7 @@ inline void translate_old_shortcuts(std::vector<std::string>& tokens) {
 }
 
 inline std::vector<std::string> words(const std::string& message) {
+    // normalize once so #Render OFF and render off go through the same command
     std::istringstream stream(message);
     stream >> std::ws;
     if (stream.peek() == '#') stream.get();
@@ -152,7 +154,7 @@ inline bool recognized(const std::string& message) {
     const auto w = words(message);
     if (w.empty()) return false;
     return w[0] == "sel" || w[0] == "cleararea" || w[0] == "goto" || w[0] == "syntropy" ||
-           w[0] == "checkpoint" || w[0] == "route" || w[0] == "cancel" ||
+           w[0] == "checkpoint" || w[0] == "route" || w[0] == "render" || w[0] == "cancel" ||
            (w[0] == "follow" && w.size() >= 2 && w[1] == "camera");
 }
 

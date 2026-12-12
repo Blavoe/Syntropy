@@ -8,8 +8,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Syntropy.dll requires the Windows x64 MSVC ABI")
 endif()
-# Bedrock and this DLL exchange STL objects. Debug iterators change the ABI,
-# so even a Debug build must use the release runtime layout here.
+# bedrock and this dll exchange stl objects, debug iterators change their layout
+# even a debug build needs the release runtime here
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 add_compile_definitions(_ITERATOR_DEBUG_LEVEL=0)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
@@ -40,9 +40,9 @@ add_library(Syntropy SHARED
     src/navigation/commands.cpp
     src/navigation/mob_avoidance.cpp
     src/navigation/movement.cpp
-    src/navigation/native_miner.cpp
-    src/navigation/navigator.cpp
-    src/navigation/pathfinder.cpp
+    src/navigation/syntropy_miner.cpp
+    src/navigation/syntropy_navigation.cpp
+    src/navigation/syntropy_path.cpp
     src/navigation/route_planning.cpp
     src/navigation/route_render.cpp
     src/navigation/selection_job.cpp
@@ -52,12 +52,19 @@ add_library(Syntropy SHARED
 )
 target_include_directories(Syntropy PRIVATE third_party/json)
 target_compile_definitions(Syntropy PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
-target_compile_options(Syntropy PRIVATE /utf-8 /bigobj /W3)
+target_compile_options(Syntropy PRIVATE /utf-8 /bigobj /W3 /Zi)
+# keep symbols for the exact dll without dropping the release linker optimizations
+target_link_options(Syntropy PRIVATE /DEBUG:FULL /INCREMENTAL:NO
+    "$<$<NOT:$<CONFIG:Debug>>:/OPT:REF>"
+    "$<$<NOT:$<CONFIG:Debug>>:/OPT:ICF>"
+)
 target_link_libraries(Syntropy PRIVATE libhat::libhat minhook EnTT::EnTT Shell32 Ole32 Uuid Version User32)
 set_target_properties(Syntropy PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 install(TARGETS Syntropy RUNTIME DESTINATION . COMPONENT SyntropyRuntime)
+install(FILES "$<TARGET_PDB_FILE:Syntropy>" DESTINATION . COMPONENT SyntropyRuntime)
 install(FILES README.md LICENSE DESTINATION . COMPONENT SyntropyRuntime)
 install(FILES licenses/GPL-3.0.txt DESTINATION licenses COMPONENT SyntropyRuntime)
 install(FILES third_party/json/LICENSE.MIT DESTINATION licenses RENAME json.txt COMPONENT SyntropyRuntime)

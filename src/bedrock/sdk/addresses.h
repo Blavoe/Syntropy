@@ -25,6 +25,8 @@ inline std::uintptr_t MobEquimentPacket_Constructor{};
 inline std::uintptr_t NetworkItemStackDescriptor_Constructor{};
 inline std::uintptr_t PacketSenderVTable{};
 inline std::uintptr_t PlayerVTable{};
+inline std::uintptr_t Potion_getDisplayName{};
+inline std::uintptr_t String_construct{};
 inline std::uintptr_t Tessellator_begin{};
 inline std::uintptr_t Tessellator_color{};
 inline std::uintptr_t Tessellator_vertex{};

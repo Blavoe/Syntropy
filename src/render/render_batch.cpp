@@ -1,8 +1,8 @@
 #include "render_batch.h"
 #include <array>
 
-Vec3<float> render_batch::origin;
-std::vector<render_batch::colored_vertex> render_batch::quad3d_render_list, render_batch::line3d_render_list;
+thread_local Vec3<float> render_batch::origin;
+thread_local std::vector<render_batch::colored_vertex> render_batch::quad3d_render_list, render_batch::line3d_render_list;
 
 void render_batch::draw_box3d_filled(const AABB& box, const rgba& fill, const rgba& outline) {
     const auto low = box.lower.sub(origin), high = box.upper.sub(origin);

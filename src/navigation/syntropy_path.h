@@ -2,15 +2,18 @@
 
 #include "../bedrock/sdk/game.h"
 #include "mob_avoidance.h"
+#include "mining_cost.h"
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
 
-class pathfinder {
+class Syntropy_path {
 public:
     enum class goal_kind : uint8_t {
         block = 0,
@@ -33,7 +36,8 @@ public:
         bridge,
         swim,
         gap_jump,
-        water_drop
+        water_drop,
+        swim_up
     };
 
     enum class cell_kind : uint8_t {
@@ -57,14 +61,19 @@ public:
         int axis_z = 0;
         int forward_distance = 10;
         float axis_penalty = 3.5f;
+        bool operator==(const path_goal&) const = default;
     };
 
     static constexpr int max_radius = 192;
-    static constexpr int max_search_nodes = 262144;
+    // height belongs to the terrain search, the water drop limit only guards a single fall
+    static constexpr int max_vertical_range = 384;
+    static constexpr int default_node_limit = 524288;
+    static constexpr int max_search_nodes = 1048576;
     struct water_crossing {
         BlockPos to{};
         int dx = 0, dz = 0;
         bool avoid_entry = false;
+        std::uint64_t until = 0;
         bool nearby(const BlockPos& p) const;
         bool blocks(const BlockPos& from, const BlockPos& dest, bool entering = false) const;
     };
@@ -72,6 +81,8 @@ public:
         int search_radius = 12;
         int vertical_range = 3;
         int max_nodes = 3500;
+        int node_limit = default_node_limit;
+        float cost_limit = std::numeric_limits<float>::infinity();
         bool allow_diagonal = true;
         bool allow_step_up = true;
         bool allow_step_down = true;
@@ -106,8 +117,11 @@ public:
         float jump_cost = 1.85f;
         float step_down_cost = 1.25f;
         float place_cost = 3.0f;
-        float break_base_cost = 2.0f;
-        float (*tool_speed)(Block*) = nullptr;
+        float break_base_cost = .5f;
+        std::function<float(Block*)> tool_speed;
+        std::function<mining::estimate(Block*)> mining_time;
+        float walk_per_tick = .24f, swim_per_tick = .096f;
+        bool allow_water_climb = false;
         float hazard_cost = 1000000.0f;
         float lateral_step_penalty = 0.20f;
     };
@@ -121,14 +135,26 @@ public:
         BlockPos to_place{0, 0, 0};
     };
 
+    enum class search_stop : uint8_t {
+        searching, goal, frontier, exhausted, expansion_limit, node_limit, cost_limit, terrain_changed
+    };
+    struct search_statistics {
+        int expanded_nodes = 0, discovered_nodes = 0, open_nodes = 0, peak_open_nodes = 0;
+        int reopened_nodes = 0, frontier_candidates = 0, pruned_nodes = 0, block_reads = 0;
+        float search_ms = 0.f;
+        search_stop reason = search_stop::searching;
+    };
+    static const char* stop_name(search_stop reason);
+
     struct search_result {
+        search_statistics stats;
         bool found = false;
         bool reached_goal = false;
         bool partial = false;
         bool frontier = false;
         bool provisional = false;
         bool height_blocked = false;
-        bool blocked_by_mob = false;
+        bool blocked_by_mob = false, missing_terrain = false;
         std::optional<BlockPos> unloaded_edge;
         int expanded_nodes = 0;
         int block_reads = 0;
@@ -138,11 +164,12 @@ public:
         std::vector<path_step> steps;
 
         void clear() {
+            stats = {};
             found = false;
             reached_goal = false;
             partial = false;
             frontier = provisional = height_blocked = false;
-            blocked_by_mob = false;
+            blocked_by_mob = missing_terrain = false;
             unloaded_edge.reset();
             expanded_nodes = 0;
             block_reads = 0;
@@ -164,10 +191,12 @@ public:
         path_search(path_search&&) noexcept;
         bool advance(BlockSource* region, int slice_nodes, float slice_ms);
         bool extend_budget();
+        void revalidate();
         void restart_at(BlockPos start, const path_goal& goal, const search_options& options, bool stop_at_frontier);
         search_result result() const;
         search_result executable_prefix(const BlockPos& from) const;
         int expanded_nodes() const;
+        search_statistics statistics() const;
         bool matches(const BlockPos& start, const path_goal& goal) const;
         const BlockPos& origin() const;
     };
@@ -191,6 +220,7 @@ public:
     static bool can_safely_break(BlockSource* region, const BlockPos& pos, bool allow_container_break = false,
                                std::optional<BlockPos> water_side = {});
     static bool is_body_passable(Block* block, bool allow_water = false);
+    static bool body_passable_at(BlockSource* region, const BlockPos& pos, bool allow_water = false);
     static bool is_safe_support(Block* block, bool walk_on_shulkers = false);
     static bool is_shulker(Block* block);
     static bool can_interact(BlockSource* region, const Vec3<float>& eye, const BlockPos& target, float reach);
@@ -209,14 +239,17 @@ public:
     static int player_feet_y(LocalPlayer* player);
     static constexpr float swim_feet_offset = .40f;
     static constexpr float max_water_entry_drop = 2.f - swim_feet_offset + .02f;
-    static bool has_footing(BlockSource* region, double x, double z, int floor_block_y, float feet_y, bool walk_on_shulkers);
+    static bool has_footing(BlockSource* region, double x, double z, float min_feet_y, float max_feet_y, bool walk_on_shulkers);
     static std::optional<BlockPos> water_contact(LocalPlayer* player, BlockSource* region);
     static bool surface_water(BlockSource* region, const BlockPos& node);
     // block -1 belongs to chunk -1, so floor the quotient west and north of zero
     [[nodiscard]] static constexpr int chunk_of(int n) noexcept { return n / 16 - (n % 16 < 0); }
     static bool chunk_has_terrain(BlockSource* region, const BlockPos& probe, int player_y, int dimension, int* reads = nullptr);
     static bool safe_swim_diagonal(BlockSource* region, const BlockPos& from, const BlockPos& to);
-    static constexpr int max_water_drop = 32;
+    static constexpr int max_water_drop = 32, max_water_climb = 10;
+    static bool safe_surface(BlockSource* region, const BlockPos& node, bool need_bank = false);
+    static bool valid_water_climb(BlockSource* region, const BlockPos& from, const BlockPos& to,
+                                  const mob_avoidance::mob_contacts& mobs, int dimension);
     static bool valid_water_drop(BlockSource* region, const BlockPos& from, const BlockPos& to);
     static bool has_side_exit(BlockSource* region, const BlockPos& junction, const std::deque<BlockPos>& trail,
                             const search_options& options);
@@ -239,7 +272,7 @@ private:
     };
 
     static float heuristic(const path_goal& goal, const BlockPos& pos);
-    static float break_cost(Block* block, const search_options& options);
+    static mining::estimate break_cost(Block* block, const search_options& options);
     static bool can_occupy(search_context& context, const BlockPos& pos,
                           const search_options& options, float bottom, float top, std::vector<BlockPos>& to_break,
                           float& extra_cost, const std::optional<BlockPos>& water_side);
@@ -247,9 +280,14 @@ private:
                               const BlockPos& from_feet, const BlockPos& dest_feet,
                               step_kind base_type, const search_options& options,
                               move_candidate& out);
+    static bool has_bank(search_context& context, const BlockPos& surface, const search_options& options, bool nearby);
+    static bool evaluate_climb(search_context& context, const BlockPos& from, const BlockPos& entry,
+                               const search_options& options, move_candidate& out);
     static void append_neighbors(search_context& context,
                                 const BlockPos& current, const search_options& options,
                                 std::vector<move_candidate>& out);
+    static bool validate_edge(search_context& context, const BlockPos& from, const path_step& step,
+                              const search_options& options);
     static bool continues_beyond(search_context& cells, const BlockPos& origin, const BlockPos& edge,
                                 const path_goal& goal, const search_options& options);
 };

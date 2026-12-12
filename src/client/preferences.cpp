@@ -1,6 +1,6 @@
 #include "preferences.h"
 #include <json.hpp>
-#include "../navigation/navigator.h"
+#include "../navigation/syntropy_navigation.h"
 #include <filesystem>
 #include <fstream>
 #include <windows.h>
@@ -21,7 +21,7 @@ void preferences::load() {
     std::ifstream stream(file);
     if (!stream) return;
     auto config = nlohmann::json::parse(stream, nullptr, false);
-    if (config.is_object()) navigator::get()->on_load_config(&config);
+    if (config.is_object()) Syntropy_navigation::get()->on_load_config(&config);
 }
 bool preferences::save() {
     const auto file = location();
@@ -30,7 +30,7 @@ bool preferences::save() {
     std::filesystem::create_directories(file.parent_path(), ec);
     if (ec) return false;
     nlohmann::json config;
-    navigator::get()->on_save_config(&config);
+    Syntropy_navigation::get()->on_save_config(&config);
     auto tmp = file;
     tmp += L"."+std::to_wstring(GetCurrentProcessId())+L".tmp";
     std::ofstream stream(tmp, std::ios::trunc);

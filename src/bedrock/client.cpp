@@ -1,4 +1,4 @@
-#include "../navigation/navigator.h"
+#include "../navigation/syntropy_navigation.h"
 #include "../client/preferences.h"
 #include "world_render.h"
 #include "follow_camera.h"
@@ -45,6 +45,17 @@ void draw_hand(std::int64_t self, void* context, std::uint8_t flags) {
     if (context) hand_drawn.store(true, std::memory_order_relaxed);
     real_hand(self, context, flags);
 }
+// the native member returns its string through rdx, keep that storage explicit
+using PotionName = void*(*)(const void*, void*, std::int32_t);
+PotionName real_potion_name{};
+void* potion_name(const void* potion, void* result, std::int32_t kind) {
+    if (potion) return real_potion_name(potion, result, kind);
+    // a missing definition reaches two native reads, stop it before either name builder
+    // let bedrock construct its own short string, theres no item or inventory write here
+    using StringConstruct = void*(*)(void*, const char*, std::size_t);
+    constexpr char fallback[] = "unknown potion";
+    return reinterpret_cast<StringConstruct>(Addresses::String_construct)(result, fallback, sizeof(fallback)-1);
+}
 using Send = void(*)(PacketSender*, Packet*);
 using StartBreak = bool(*)(GameMode*, const BlockPos&, std::uint8_t, bool&);
 using Destroy = bool(*)(GameMode*, const BlockPos&, std::uint8_t);
@@ -76,6 +87,30 @@ void log(const char* text) {
     if (!ec) std::ofstream(dir/L"startup.log", std::ios::app)<<text<<'\n';
 }
 
+void log_native_bindings() {
+    const auto image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"Minecraft.Windows.exe"));
+    if (!image) return;
+    const struct { const char* name; std::uintptr_t address; } bindings[] = {
+        {"client update", Addresses::ClientInstance_update}, {"actor rotation", Addresses::ActorRotation},
+        {"world render", Addresses::LevelRenderer_renderLevel}, {"hand render", Addresses::ItemInHandRenderer_render},
+        {"material registry", Addresses::MaterialRegistry}, {"mesh submit", Addresses::MeshHelpers_renderMeshImmediately},
+        {"tess begin", Addresses::Tessellator_begin}, {"tess color", Addresses::Tessellator_color},
+        {"tess vertex", Addresses::Tessellator_vertex}, {"destroy rate", Addresses::GameMode_getDestroyRate},
+        {"tool speed", Addresses::ItemStack_getDestroySpeed},
+        {"potion name", Addresses::Potion_getDisplayName}, {"native string", Addresses::String_construct}
+    };
+    // Windows reports an image offset, keep the same basis so a crash can be matched to this build
+    log("Syntropy pathfinding-08");
+    log("native bindings for Bedrock 1.21.2.02");
+    for (const auto& binding : bindings) {
+        if (binding.address < image) continue;
+        char line[128]{};
+        std::snprintf(line, sizeof(line), "%s rva=0x%llx", binding.name,
+            static_cast<unsigned long long>(binding.address-image));
+        log(line);
+    }
+}
+
 bool compatible_game() {
     if (!GetModuleHandleW(L"Minecraft.Windows.exe")) return false;
     WCHAR exe[MAX_PATH]{};
@@ -104,7 +139,7 @@ std::uintptr_t slot(std::uintptr_t table, std::size_t index) {
 void corrected(const float* a, const float* b, const float* c, std::shared_ptr<Packet> packet) {
     bool ignored = false;
     if (packet && packet->getId() == PacketID::CorrectPlayerMovePrediction)
-        navigator::get()->on_receive_packet(packet.get(), ignored);
+        Syntropy_navigation::get()->on_receive_packet(packet.get(), ignored);
     real_correction(a, b, c, std::move(packet));
 }
 void observe_corrections() {
@@ -121,18 +156,10 @@ void observe_corrections() {
 }
 
 using Clock = std::chrono::steady_clock;
-struct view_frame {
-    LocalPlayer* player{};
-    std::optional<Vec2<float>> angles;
-    Clock::time_point at{};
-    bool first_person_hand = false, fresh = false;
-};
-view_frame frame;
 follow_camera::controller follow;
-std::mutex mouse_sample_mutex;
-struct mouse_sample { std::intptr_t context = 0; short x = 0, y = 0; char flags = 0; };
-mouse_sample last_mouse_move;
-const char* camera_status = "waiting for a first-person step or action";
+LocalPlayer* camera_player{};
+std::optional<Vec2<float>> camera_target_snapshot;
+std::atomic<const char*> camera_status{"waiting for a first-person step or action"};
 
 bool has_game_focus() {
     const auto owns = [](HWND window) {
@@ -142,71 +169,68 @@ bool has_game_focus() {
     const HWND front = GetForegroundWindow();
     if (!front) return false;
     if (owns(front)) return true;
+    // the framed UWP window needs extra checks, not another window tree walk every frame
+    static thread_local HWND last_front{};
+    static thread_local Clock::time_point last_check{};
+    static thread_local bool last_result = false;
+    const auto now = Clock::now();
+    if (front == last_front && now-last_check<std::chrono::milliseconds(90)) return last_result;
+    last_front = front;
+    last_check = now;
     // ApplicationFrameHost can own the visible Bedrock window on Windows 10
     GUITHREADINFO info{};
     info.cbSize = sizeof(info);
     if (GetGUIThreadInfo(0, &info) && info.hwndFocus) {
-        if (owns(info.hwndFocus)) return true;
-        if (info.hwndFocus != front && GetAncestor(info.hwndFocus, GA_ROOT) != front) return false;
+        if (owns(info.hwndFocus)) return last_result = true;
+        if (info.hwndFocus != front && GetAncestor(info.hwndFocus, GA_ROOT) != front) return last_result = false;
     }
     const auto core = FindWindowExW(front, nullptr, L"Windows.UI.Core.CoreWindow", nullptr);
-    return owns(core) && IsWindowVisible(core);
+    return last_result = owns(core) && IsWindowVisible(core);
 }
 
-void steer_camera(LocalPlayer* player) {
-    const auto* path = navigator::get();
+void steer_camera(std::optional<Vec2<float>> visible, bool first_person_hand) {
+    const auto* path = Syntropy_navigation::get();
     if (!path->follows_camera()) {
         follow.reset();
-        frame.fresh = false;
         return;
     }
-    const auto target = path->camera_target(player);
-    if (!target) {
+    if (!camera_target_snapshot) {
         follow.pause();
-        frame.fresh = false;
         return;
     }
+    const auto& target = camera_target_snapshot;
     const int mode = perspective.load(std::memory_order_relaxed);
-    if (mode > 0 || (mode < 0 && !frame.first_person_hand)) {
+    if (mode > 0 || (mode < 0 && !first_person_hand)) {
         camera_status = mode > 0 ? "third person, camera is free" : "waiting for Bedrock to confirm first person";
         follow.pause();
-        frame.fresh = false;
         return;
     }
-    const auto now = Clock::now();
-    if (frame.player != player || !frame.angles || now-frame.at>std::chrono::milliseconds(500)) {
+    if (!visible) {
         follow.pause();
         camera_status = "waiting for a valid world view";
         return;
     }
-    if (!frame.fresh) return;
-    frame.fresh = false;
     if (!has_game_focus()) {
         follow.pause();
         return;
     }
-    mouse_sample mouse;
-    {
-        std::lock_guard lock(mouse_sample_mutex);
-        mouse = last_mouse_move;
-    }
-    if ((!mouse.context || mouse.context != mouse_context.load(std::memory_order_relaxed)) && !follow.uses_system_mouse()) follow.use_system_mouse();
-    const auto motion = follow.next(*frame.angles, *target, std::chrono::duration<double>(now.time_since_epoch()).count());
-    const bool aligned = std::abs(std::remainder(target->y-frame.angles->y, 360.f)) < 2.f &&
-        std::abs(target->x-frame.angles->x) < 2.f;
+    const auto now = Clock::now();
+    const auto motion = follow.next(*visible, *target, std::chrono::duration<double>(now.time_since_epoch()).count());
+    const bool aligned = std::abs(std::remainder(target->y-visible->y, 360.f)) < 2.f &&
+        std::abs(target->x-visible->x) < 2.f;
     if (aligned) camera_status = "camera lined up with the action";
     else if (follow.unresponsive()) camera_status = "the last frame showed no turn";
     else camera_status = "turning toward the next step or block";
     if (motion.x == 0 && motion.y == 0) return;
-    if (!follow.uses_system_mouse()) {
-        real_mouse(mouse.context, 0, 0, mouse.x, mouse.y, short(motion.x), short(motion.y), mouse.flags);
-    } else {
-        INPUT input{};
-        input.type = INPUT_MOUSE;
-        input.mi.dx = motion.x;
-        input.mi.dy = motion.y;
-        input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE;
-        if (SendInput(1, &input, sizeof(input)) != 1) camera_status = "Windows rejected the mouse input";
+    // the native mouse handler belongs to the input thread, send frame paced turns through Windows
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = motion.x;
+    input.mi.dy = motion.y;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE;
+    if (SendInput(1, &input, sizeof(input)) != 1) {
+        follow.pause();
+        camera_status = "Windows rejected the mouse input";
     }
 }
 
@@ -214,66 +238,81 @@ std::int64_t update(ClientInstance* client, bool flag) {
     {
         std::lock_guard lock(game_state);
         if (client != Game::clientInstance) {
-            frame = {};
+            inventory_util::reset_equipment();
             follow.reset();
+            camera_player = nullptr;
+            camera_target_snapshot.reset();
             hand_drawn = false;
             perspective = -1;
-            std::lock_guard sample_lock(mouse_sample_mutex);
-            last_mouse_move = {};
         }
         Game::clientInstance = client;
-        steer_camera(Game::getLocalPlayer());
-        native_miner::refresh_active();
+        Syntropy_miner::refresh_active();
     }
     const auto result = real_update(client, flag);
     {
         std::lock_guard lock(game_state);
-        native_miner::refresh_active();
-        navigator::get()->on_selection_client_update();
+        Syntropy_miner::refresh_active();
+        Syntropy_navigation::get()->on_selection_client_update();
         observe_corrections();
+        // snapshot action angles on the game update thread, only smooth them on render
+        camera_player = Game::getLocalPlayer();
+        static bool announced = false;
+        if (!announced && camera_player && camera_player->level && camera_player->stateVector &&
+            Game::clientInstance && Game::clientInstance->getRegion()) {
+            announced = true;
+            Game::DisplayClientMessage("Ready! Type #syntropy for commands");
+        }
+        camera_target_snapshot = Syntropy_navigation::get()->camera_target(camera_player);
     }
     return result;
 }
 bool chat(std::int64_t, const std::string& message) {
     std::lock_guard lock(game_state);
-    if (!message.empty() && !navigator::intercept_selection_command(message))
-        Game::DisplayClientMessage("[Syntropy] message blocked, type syntropy or #syntropy for commands");
+    if (!message.empty() && !Syntropy_navigation::intercept_selection_command(message))
+        Game::DisplayClientMessage("message blocked, type syntropy or #syntropy for commands");
     return false;
 }
 void tick(Actor* actor) {
     {
         std::lock_guard lock(game_state);
         auto* player = Game::getLocalPlayer();
-        if (player && actor == player) navigator::get()->on_normal_tick(player);
+        if (player && actor == player) Syntropy_navigation::get()->on_normal_tick(player);
     }
     real_tick(actor);
 }
 float* rotate(std::int64_t a, std::int64_t b, Actor* actor) {
     auto* result = real_rotate(a, b, actor);
-    if (native_miner::current()) {
+    if (Syntropy_miner::current()) {
         std::lock_guard lock(game_state);
-        if (actor == Game::getLocalPlayer()) native_miner::refresh_active();
+        if (actor == Game::getLocalPlayer()) Syntropy_miner::refresh_active();
     }
     return result;
 }
 std::int64_t render(LevelRenderer* level, ScreenContext* context, std::int64_t arg) {
     const auto result = real_render(level, context, arg);
+    static thread_local bool drawing = false;
+    if (drawing) return result;
+    struct frame_guard { bool& active; ~frame_guard() { active = false; } } guard{drawing};
+    drawing = true;
     const bool hand = hand_drawn.exchange(false, std::memory_order_relaxed);
-    std::lock_guard lock(game_state);
-    auto* client = Game::clientInstance;
-    if (level && context && client && navigator::get()->follows_camera()) {
-        auto* hmd = client->getHMDState();
-        frame = {Game::getLocalPlayer(), follow_camera::rendered_angles(hmd->lastLevelView, hmd->lastLevelProjection), Clock::now(), hand, true};
-    } else frame = {};
-    world_render::draw(level, context);
+    bool has_geometry = false;
+    {
+        std::lock_guard lock(game_state);
+        auto* client = Game::clientInstance;
+        if (client && level && context && Syntropy_navigation::get()->follows_camera()) {
+            auto* player = Game::getLocalPlayer();
+            auto* hmd = player && player == camera_player ? client->getHMDState() : nullptr;
+            // use the same rendered view for every turn, not a sample left for the next game tick
+            if (hmd) steer_camera(follow_camera::rendered_angles(hmd->lastLevelView, hmd->lastLevelProjection), hand);
+        } else follow.pause();
+        has_geometry = world_render::prepare(level, context);
+    }
+    // native tessellation no longer holds the movement and packet callback lock
+    if (has_geometry) world_render::submit(context);
     return result;
 }
 void mouse(std::intptr_t context, char key, char pressed, short x, short y, short dx, short dy, char flags) {
     mouse_context.store(context, std::memory_order_relaxed);
-    if (key == 0 && (dx || dy)) {
-        std::lock_guard lock(mouse_sample_mutex);
-        last_mouse_move = {context, x, y, flags};
-    }
     real_mouse(context, key, pressed, x, y, dx, dy, flags);
 }
 void send(PacketSender* sender, Packet* packet) {
@@ -281,23 +320,34 @@ void send(PacketSender* sender, Packet* packet) {
         const auto id = packet->getId();
         // slash commands can also leave through the packet sender
         if (id == PacketID::Text || id == PacketID::CommandRequest) return;
-        if (id == PacketID::PlayerAuthInput || id == PacketID::MobEquipment) {
+        if (id == PacketID::MobEquipment) {
+            const auto* equipment = static_cast<MobEquipmentPacket*>(packet);
+            const auto actor = equipment->mRuntimeId.id;
+            const int selected = equipment->mSelectedSlot;
+            const auto container = equipment->mContainerId;
+            real_send(sender, packet);
+            // this only observes the native sender, it isnt a server acknowledgement
             std::lock_guard lock(game_state);
-            if (id == PacketID::MobEquipment) {
-                auto* e = static_cast<MobEquipmentPacket*>(packet);
-                if (e->mContainerId == ContainerID::Inventory) player_util::selected_slot_server_side = e->mSelectedSlot;
-            } else {
-                bool ignored = false;
-                navigator::get()->on_send_packet(packet, ignored);
-                native_miner::apply_final_aim(packet);
-            }
+            inventory_util::observe_equipment(actor, selected, container);
+            return;
+        }
+        if (id == PacketID::PlayerAuthInput) {
+            std::lock_guard lock(game_state);
+            bool ignored = false;
+            Syntropy_navigation::get()->on_send_packet(packet, ignored);
+            Syntropy_miner::apply_final_aim(packet);
         }
     }
     real_send(sender, packet);
 }
 bool begin(GameMode* mode, const BlockPos& pos, std::uint8_t face, bool& done) {
     BlockPos target = pos;
-    if (!native_miner::hook_target(mode, target, face)) {
+    bool allowed;
+    {
+        std::lock_guard lock(game_state);
+        allowed = Syntropy_miner::hook_target(mode, target, face);
+    }
+    if (!allowed) {
         done = false;
         return false;
     }
@@ -305,7 +355,12 @@ bool begin(GameMode* mode, const BlockPos& pos, std::uint8_t face, bool& done) {
 }
 bool dig(GameMode* mode, const BlockPos& pos, std::uint8_t face, const Vec3<float>& eye, bool& done) {
     BlockPos target = pos;
-    if (!native_miner::hook_target(mode, target, face)) {
+    bool allowed;
+    {
+        std::lock_guard lock(game_state);
+        allowed = Syntropy_miner::hook_target(mode, target, face);
+    }
+    if (!allowed) {
         done = false;
         return false;
     }
@@ -313,11 +368,22 @@ bool dig(GameMode* mode, const BlockPos& pos, std::uint8_t face, const Vec3<floa
 }
 bool destroy(GameMode* mode, const BlockPos& pos, std::uint8_t face) {
     BlockPos target = pos;
-    if (!native_miner::hook_target(mode, target, face) || !(target == pos)) return false;
+    bool allowed;
+    {
+        std::lock_guard lock(game_state);
+        allowed = Syntropy_miner::hook_target(mode, target, face);
+    }
+    if (!allowed || !(target == pos)) return false;
     return real_destroy(mode, target, face);
 }
 void stop(GameMode* mode, const BlockPos& pos) {
-    if (!native_miner::owns(mode)) real_stop(mode, pos);
+    bool owned;
+    {
+        // only the selection snapshot needs our lock, Bedrock runs after its released
+        std::lock_guard lock(game_state);
+        owned = Syntropy_miner::owns(mode);
+    }
+    if (!owned) real_stop(mode, pos);
 }
 
 // roll back only the hooks added by this registration
@@ -353,6 +419,7 @@ DWORD WINAPI start(void*) {
             log("a required game function is missing, Syntropy didn't start");
             return 2;
         }
+        log_native_bindings();
         preferences::load();
         const auto status = MH_Initialize();
         if (status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED) {
@@ -360,7 +427,8 @@ DWORD WINAPI start(void*) {
             return 3;
         }
         hook_registration events;
-        if (!(events.add(Addresses::ClientInstance_update, &update, real_update) &&
+        if (!(events.add(Addresses::Potion_getDisplayName, &potion_name, real_potion_name) &&
+              events.add(Addresses::ClientInstance_update, &update, real_update) &&
               events.add(Addresses::ClientInstanceScreenModel_sendChatMessage, &chat, real_chat) &&
               events.add(slot(Addresses::PlayerVTable, 26), &tick, real_tick) &&
               events.add(Addresses::ActorRotation, &rotate, real_rotate) &&
@@ -384,6 +452,7 @@ DWORD WINAPI start(void*) {
         hook_registration hand;
         if (!hand.add(Addresses::ItemInHandRenderer_render, &draw_hand, real_hand) || !hand.enable())
             log("hand pass unavailable, using the game perspective");
+        log("potion name guard ready");
         log("Syntropy is ready, type #syntropy for commands");
     } catch (...) {
         log("Syntropy failed to start");
@@ -395,9 +464,9 @@ DWORD WINAPI start(void*) {
 
 ClientInstance* Game::clientInstance = nullptr;
 const char* Game::followCameraStatus() {
-    if (!navigator::get()->is_running()) return "camera follow ready, no active route or mining action";
+    if (!Syntropy_navigation::get()->is_running()) return "camera follow ready, no active route or mining action";
     if (perspective.load(std::memory_order_relaxed) > 0) return "third person, camera is free";
-    return camera_status;
+    return camera_status.load(std::memory_order_relaxed);
 }
 bool Game::primaryClick(bool pressed) {
     const auto context = mouse_context.load(std::memory_order_relaxed);
@@ -419,7 +488,9 @@ void Game::DisplayClientMessage(const char* format, ...) {
     va_start(args, format);
     std::vsnprintf(text.data(), text.size(), format, args);
     va_end(args);
-    p->displayClientMessage(text.data());
+    // keep the prefix here so every command and mining message uses the same colors
+    const std::string prefix = "\u00a7r\u00a7f[\u00a79Syntropy\u00a7f] ";
+    p->displayClientMessage(prefix + text.data());
 }
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
