@@ -6,8 +6,7 @@ Syntropy can travel to coordinates, navigate rough terrain and water, mine obsta
 
 **Supported version:** Bedrock `1.21.2.02` (Windows package `1.21.202.0`)
 
->Still in beta. Native hooks and offsets are tied to this game build no need to say but Obviously this is very inspired in Baritone
-
+> Still in beta. Native hooks and offsets are tied to this game build. Heavily inspired by Baritone.
 
 ## Getting started
 
